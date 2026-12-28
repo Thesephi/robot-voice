@@ -38,6 +38,9 @@ jobs:
       - name: Install ImageMagick
         run: brew install imagemagick
 
+      - name: Fetch package dependencies
+        run: blood pkg fetch
+
       - name: Build
         run: ./build.sh
 
