@@ -1,0 +1,25 @@
+/// `robot_voice`: record the microphone, apply a robotic ring-modulation filter,
+/// and save the result as a WAV file. macOS only (CoreAudio capture).
+///
+/// Two programs share the package:
+/// - `robot_voice.gui.main` (entry): push-to-talk window — hold the button to
+///   record, release to robotize and save.
+/// - `robot_voice.main`: CLI — record until Enter, robotize, save.
+Package {
+    name: "robot_voice"
+    version: "0.1.0"
+    entry: "robot_voice.gui.main"
+    deps: [
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["mic_record", "mic_stop_clear", "mic_stop_request", "mic_quit", "robot_exe_dir"]
+        macos: Link {
+            c_sources: ["mic_capture.c", "paths.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            frameworks: ["AudioToolbox", "CoreAudio", "CoreFoundation"]
+        }
+    }
+}

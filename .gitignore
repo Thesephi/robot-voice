@@ -1,0 +1,8 @@
+# Build artifacts (produced by build.sh)
+release/
+
+# Recording output
+*.wav
+
+# macOS metadata
+.DS_Store

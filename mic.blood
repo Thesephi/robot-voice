@@ -1,0 +1,25 @@
+namespace robot_voice
+
+/// Raw mono microphone capture through CoreAudio AudioQueue (macOS only).
+pub shareable extern service Mic {
+    /// Records up to `out.len()` mono float32 frames from the default input device at
+    /// `sample_rate` Hz. When `stop_on_enter` is nonzero the call returns early once the
+    /// user presses Enter. Returns the number of frames recorded, or a negative
+    /// OSStatus when the input queue could not run.
+    @target(os: "macos")
+    fn record(mut out: [f32], sample_rate: f64, stop_on_enter: i32) -> i64 = "mic_record";
+
+    /// Clears the push-to-talk stop flag. Call on button press, before starting a
+    /// recording, so a stale release from a previous take cannot cut it short.
+    @target(os: "macos")
+    fn stop_clear() = "mic_stop_clear";
+
+    /// Requests that an in-flight `record` stop early. Call on button release.
+    @target(os: "macos")
+    fn stop_request() = "mic_stop_request";
+
+    /// Unblocks any in-flight `record` for app shutdown. Never cleared, so it cannot
+    /// race with `stop_clear`.
+    @target(os: "macos")
+    fn quit() = "mic_quit";
+}

@@ -1,0 +1,219 @@
+namespace robot_voice.gui
+
+// Push-to-talk GUI: hold the round button to record, release to robotize and save.
+//
+// The microphone is captured on a background worker task so the UI loop never
+// blocks. Press sends `Cmd.Start` over a channel; release sets the C-level stop
+// flag via `Mic.stop_request` (the worker is blocked inside `Mic.record` and
+// cannot watch the channel). The worker robotizes, encodes, and writes the WAV,
+// then reports the outcome; the UI polls the result channel on a timer tick.
+
+const SR: u32 = 44100
+const SR_F64: f64 = 44100.0
+const MAX_SECONDS: f64 = 120.0
+const CARRIER_HZ: f32 = 55.0
+const OUT_NAME: str = "robot_voice.wav"
+const TICK_MS: i64 = 100
+
+/// UI messages.
+@derive(Copy, Eq)
+pub enum Msg {
+    Press
+    Release
+    Tick
+}
+
+/// Command sent to the worker when a take starts.
+@derive(Copy)
+pub enum Cmd {
+    Start
+}
+
+/// Outcome reported by the worker after a take.
+@derive(Copy)
+pub enum Outcome {
+    Saved
+    MicFailed
+    Empty
+    WriteFailed
+}
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Idle
+    Recording
+    Processing
+}
+
+pub struct State {
+    phase: Phase
+    status: str
+}
+
+/// Next command, or `None` once the channel closes (app shutdown).
+priv fn next_cmd(cmd_ch: std.sync.Channel<Cmd>) -> Option<Cmd> {
+    try { .Some(cmd_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let bg = match s.phase {
+        Phase.Idle => ui.Color.srgb(64, 64, 72, 1.0)
+        Phase.Recording => ui.Color.srgb(253, 71, 96, 1.0)
+        Phase.Processing => ui.Color.srgb(64, 64, 72, 1.0)
+    }
+    // Root is a stack so the status line can overlay the viewport bottom without
+    // claiming layout space — that keeps the button centered against the full
+    // viewport. A Stack places children top-left and ignores align/justify, so each
+    // full-size layer centers its own content with a Col inside.
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        let st = v.style(ui.Style { corners: ui.CornerShape.Circle, bg: .Some(bg) })
+        // Status layer (declared first = behind): pinned to the viewport bottom.
+        v.col("status_bar", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+            v.text("status", s.status, ui.StyleId.none())
+        }
+        // Button layer (declared second = in front, so it keeps press input):
+        // fills the viewport and centers the button + wave ring.
+        v.col("btn_area", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            // Stack layers the wave-ring canvas (back) under the button (front).
+            v.stack("wave", ui.Box { min_w: 200.0, max_w: 200.0, min_h: 200.0, max_h: 200.0 }) { mut v =>
+                if s.phase == Phase.Recording {
+                    // Faint track ring plus a bright pulse that travels around it while recording.
+                    v.canvas("wave_canvas", ui.Size { w: 200.0, h: 200.0 }, |mut c, _| {
+                        let center = ui.canvas.Pt.new(100.0, 100.0)
+                        let faint = ui.Color.srgb(253, 71, 96, 0.22)
+                        let red = ui.Color.srgb(253, 71, 96, 1.0)
+                        let track = ui.canvas.StrokeStyle { width: 3.0, ink: faint, caps: ui.CAP_ROUND }
+                        c.arc(center, 86.0, 0.0, 6.2831853, track)
+                        let pulse = ui.canvas.StrokeStyle { width: 5.0, ink: red, s0: 0.0, s1: 0.2, tail_feather_px: 26.0, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Slide { period_ns: 1200000000u64 } }
+                        c.arc(center, 86.0, 0.0, 6.2831853, pulse)
+                    })
+                }
+                // btn_wrap fills the 200x200 stack and centers the 150x150 button —
+                // the stack itself is top-left aligned, so it cannot center for us.
+                v.col("btn_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.col("ptt", ui.Box { min_w: 150.0, max_w: 150.0, min_h: 150.0, max_h: 150.0, align: .Center, justify: .Center, style: st }) { mut v =>
+                        v.system_symbol("mic", "mic.fill", 80.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(255, 255, 255, 1.0) })
+                    }
+                    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                        match e.kind {
+                            ui.InputKind.Down { .. } => .Send(Msg.Press),
+                            ui.InputKind.Up { .. } => .Send(Msg.Release),
+                            ui.InputKind.Cancel => .Send(Msg.Release),
+                            _ => .Pass
+                        }
+                    })
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, robot_voice.Mic, robot_voice.Paths, std.tasks.PoolTasks, ui.WindowHost } {
+        // Resolve where takes are saved: next to the executable, unless the
+        // binary is running from Blood's build cache (`blood run`), in which
+        // case fall back to the current directory.
+        let dir_buf: Vec<u8> = Vec.filled(1024, 0)
+        let dir_len: i64 = {
+            let s = dir_buf.slice_mut(0, 1024)
+            robot_voice.Paths.exe_dir(mut s)
+        }
+        let out_path: str = {
+            let path: str = OUT_NAME.clone()
+            if dir_len > 0 {
+                let dir = std.text.from_utf8_lossy(dir_buf.view_of()[0..dir_len.to_u64()])
+                if !dir.contains("/.cache/blood/") {
+                    path = dir
+                    path.push("/")
+                    path.push(OUT_NAME)
+                }
+            }
+            path
+        }
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let ui_res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let ui_cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let state = State { phase: Phase.Idle, status: "Hold to talk" }
+        scope {
+            let worker = fork {
+                loop {
+                    let .Some(cmd) = next_cmd(cmd_ch) else { break }
+                    match cmd {
+                        Cmd.Start => {
+                            let cap = (MAX_SECONDS * SR_F64).to_u64()
+                            let buf: Vec<f32> = Vec.filled(cap, 0.0)
+                            let n: i64 = {
+                                let s = buf.slice_mut(0, cap)
+                                robot_voice.Mic.record(mut s, SR_F64, 0)
+                            }
+                            let outcome = if n < 0 {
+                                Outcome.MicFailed
+                            } else if n == 0 {
+                                Outcome.Empty
+                            } else {
+                                buf.truncate(n.to_u64())
+                                let robot = robot_voice.robotize(buf.view_of(), SR, CARRIER_HZ)
+                                try {
+                                    let wav = audio.encode_wav_mono_i16(robot.view_of(), SR)?
+                                    std.sys.Fs.write(out_path, wav)?
+                                    Outcome.Saved
+                                } catch {
+                                    audio.Error { .. } => Outcome.WriteFailed
+                                    std.sys.IoError { .. } => Outcome.WriteFailed
+                                }
+                            }
+                            let _ = res_ch.send(outcome)
+                        }
+                    }
+                }
+            }
+            let code = ui.app.run("Voice Changer", 480.0, 280.0, state, draw, |mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+                match move msg {
+                    Msg.Press => {
+                        if s.phase == Phase.Idle {
+                            robot_voice.Mic.stop_clear()
+                            let _ = ui_cmd_sink.try_send(Cmd.Start)
+                            s.phase = Phase.Recording
+                            s.status = ""
+                        }
+                    }
+                    Msg.Release => {
+                        if s.phase == Phase.Recording {
+                            robot_voice.Mic.stop_request()
+                            s.phase = Phase.Processing
+                            s.status = "Processing…"
+                            cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+                        }
+                    }
+                    Msg.Tick => {
+                        if s.phase == Phase.Processing {
+                            match ui_res_rx.try_recv() {
+                                Ok(Outcome.Saved) => {
+                                    let msg: str = "Saved "
+                                    msg.push(out_path)
+                                    s.status = msg
+                                    s.phase = Phase.Idle
+                                }
+                                Ok(Outcome.MicFailed) => { s.status = "Microphone capture failed"; s.phase = Phase.Idle }
+                                Ok(Outcome.Empty) => { s.status = "Nothing recorded — hold while talking"; s.phase = Phase.Idle }
+                                Ok(Outcome.WriteFailed) => { s.status = "Save failed"; s.phase = Phase.Idle }
+                                Err(std.sync.TryRecvError.Empty) => cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+                                Err(std.sync.TryRecvError.Closed) => { s.phase = Phase.Idle; s.status = "Hold to talk" }
+                            }
+                        }
+                    }
+                }
+            })
+            robot_voice.Mic.quit()
+            std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(res_ch)
+            let _ = std.tasks.Task.join(move worker)
+            std.sync.Channel.release(move cmd_ch)
+            std.sync.Channel.release(move res_ch)
+            std.sync.Sink.release(move ui_cmd_sink)
+            std.sync.Receiver.release(move ui_res_rx)
+            code
+        }
+    }
+}

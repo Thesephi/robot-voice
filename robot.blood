@@ -1,0 +1,31 @@
+namespace robot_voice
+
+/// Classic robot voice: ring-modulate the input with a low sine carrier, then
+/// normalize the result to a fixed peak so quiet mics still come out loud.
+pub fn robotize(samples: [f32], sample_rate: u32, carrier_hz: f32) -> Vec<f32> {
+    let n = samples.len()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let step = carrier_hz / sample_rate.to_f32()
+    let phase: f32 = 0.0
+    for i in 0..n {
+        out.push(samples[i] * audio.fast_sin01(phase))
+        phase += step
+        if phase >= 1.0 { phase -= 1.0 }
+    }
+    normalize_peak(out.view_of(), 0.9)
+}
+
+/// Scales `v` so its loudest sample lands exactly at `target`; silence stays silent.
+priv fn normalize_peak(v: [f32], target: f32) -> Vec<f32> {
+    let peak: f32 = 0.0
+    for x in v {
+        let a = x.abs()
+        if a > peak { peak = a }
+    }
+    let scale = if peak > 0.0 { target / peak } else { 0.0 }
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for x in v {
+        out.push(x * scale)
+    }
+    out
+}

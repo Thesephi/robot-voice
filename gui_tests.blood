@@ -1,0 +1,15 @@
+namespace robot_voice.gui
+
+test "exe_dir returns a valid absolute directory" {
+    provide { robot_voice.Paths } {
+        let buf: Vec<u8> = Vec.filled(1024, 0)
+        let n: i64 = {
+            let s = buf.slice_mut(0, 1024)
+            robot_voice.Paths.exe_dir(mut s)
+        }
+        assert n > 0
+        let dir = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+        assert dir.starts_with("/")
+        assert dir.len() > 1
+    }
+}

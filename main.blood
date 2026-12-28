@@ -1,0 +1,52 @@
+namespace robot_voice
+
+const SR: u32 = 44100
+const SR_F64: f64 = 44100.0
+const DEFAULT_MAX_SECONDS: f64 = 15.0
+const CARRIER_HZ: f32 = 55.0
+const OUT_PATH: str = "robot_voice.wav"
+
+/// Record the microphone, apply the robotic ring-modulation filter, and save a WAV.
+///
+/// Usage: `robot_voice [SECONDS] [OUT.wav]`
+/// Without SECONDS, recording runs until Enter is pressed (auto-stops after 15 s).
+pub fn main() -> u8 fails { std.sys.IoError, audio.Error } {
+    provide { std.sys.Host, Mic } {
+        let args = std.os.args()
+        let max_seconds = if args.len() > 0 {
+            std.num.clamp(std.num.parse_f64(args[0])?? DEFAULT_MAX_SECONDS, 0.5, 600.0)
+        } else {
+            DEFAULT_MAX_SECONDS
+        }
+        let out_path = if args.len() > 1 { args[1].clone() } else { OUT_PATH.clone() }
+
+        std.sys.Stdio.write_out("speak now — press Enter when done (auto-stops in ${max_seconds}s)\n")?
+
+        let cap = (max_seconds * SR_F64).to_u64()
+        let buf: Vec<f32> = Vec.filled(cap, 0.0)
+        let n: i64 = {
+            let s = buf.slice_mut(0, cap)
+            Mic.record(mut s, SR_F64, 1)
+        }
+        if n <= 0 {
+            std.sys.Stdio.write_out("microphone capture failed (code $n) — check System Settings > Privacy & Security > Microphone\n")?
+            return 1
+        }
+        buf.truncate(n.to_u64())
+
+        let peak: f32 = 0.0
+        for x in buf.view_of() {
+            let a = x.abs()
+            if a > peak { peak = a }
+        }
+        if peak == 0.0 {
+            std.sys.Stdio.write_out("warning: recorded silence — the mic may be muted or access denied\n")?
+        }
+
+        let robot = robotize(buf.view_of(), SR, CARRIER_HZ)
+        let wav = audio.encode_wav_mono_i16(robot.view_of(), SR)?
+        std.sys.Fs.write(out_path, wav)?
+        std.sys.Stdio.write_out("saved $out_path\n")?
+        return 0
+    }
+}

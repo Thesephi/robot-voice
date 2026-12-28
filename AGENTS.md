@@ -1,0 +1,49 @@
+# AGENTS.md
+
+`robot_voice` — a macOS push-to-talk voice changer written in Blood. It records the
+microphone, applies a robotic ring-modulation filter, and saves a WAV. Two entries:
+the GUI `robot_voice.gui.main` (package default) and the CLI `robot_voice.main`.
+
+## Setup
+
+- `export PATH="$HOME/.blood/bin:$PATH"` — run every command from the package root
+  (the directory holding `package.blood`).
+- macOS only (CoreAudio capture); the app needs microphone permission.
+
+## Commands
+
+- `blood check` — typecheck & ownership. `blood lint` — lints (`--fix` to autofix).
+  `blood test` — run tests.
+- `blood build [ENTRY] [-o OUT]` — compile (default entry `robot_voice.gui.main`).
+  `blood run [ENTRY] [-- ARGS]` — build and run, for development.
+
+## Build & run
+
+- `./build.sh` writes `release/`: `gui`, `robot-voice`, and `Voice Changer.app`
+  (icon rendered from `resources/mic.svg`, ad-hoc signed).
+- Run `release/gui` (GUI) or `release/robot-voice [SECONDS] [OUT.wav]` (CLI).
+
+## Layout
+
+- Root holds code only: `*.blood`, `*.c`, `package.blood`, `package.lock`, `build.sh`.
+  Key files: `gui.blood` (UI), `main.blood` (CLI entry), `robot.blood` (ring mod),
+  `mic.blood` + `mic_capture.c` (capture), `paths.blood` + `paths.c` (save location).
+- `resources/mic.svg` — icon source. `release/` — generated artifacts. `*.wav` —
+  recording output; leave them alone.
+
+## Blood gotchas
+
+- `on_input { … }` must immediately follow the node it targets — it attaches to the
+  last closed node.
+- `Stack` ignores `align`/`justify` (it overlays children top-left). Use `Col` to
+  center; a `.Fill` child of a `Stack` fills it.
+- There is no `let mut` (Blood ≠ Rust). Mutable bindings take a `mut` prefix
+  (`mut v`, `mut s`) — copy the pattern from the existing files.
+- Input handler signature: `|move e: ui.InputEvent| -> ui.Reply<Msg>`.
+
+## WAV save location
+
+The GUI saves `robot_voice.wav` next to the executable. `paths.c` (`robot_exe_dir`)
+special-cases `.app` bundles: when the exe path ends in `…/Contents/MacOS`, the WAV
+goes to the `.app`'s parent directory instead of inside the bundle. The CLI writes to
+the `[OUT.wav]` argument, defaulting to `robot_voice.wav` in the working directory.
