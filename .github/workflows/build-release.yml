@@ -1,0 +1,61 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood/toolchains/v$BLOOD_VERSION" "$HOME/.blood/bin"
+          curl -sL -o /tmp/blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          echo "$BLOOD_SHA256  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          tar xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v$BLOOD_VERSION"
+          ln -sfn "../toolchains/v$BLOOD_VERSION" "$HOME/.blood/default"
+          ln -sfn ../default/blood "$HOME/.blood/bin/blood"
+          ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install ImageMagick
+        run: brew install imagemagick
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Package release zip
+        run: |
+          cd release
+          zip -ryX ../robot-voice-macos.zip "Voice Changer.app" gui robot-voice
+          cd ..
+          shasum -a 256 robot-voice-macos.zip | tee robot-voice-macos.zip.sha256
+
+      - name: Publish nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete nightly --cleanup-tag --yes || true
+          gh release create nightly \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Nightly build" \
+            --notes "Automated build of ${GITHUB_SHA:0:7} from main, published $(date -u '+%Y-%m-%d %H:%M UTC')." \
+            robot-voice-macos.zip robot-voice-macos.zip.sha256
