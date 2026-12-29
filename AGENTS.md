@@ -19,9 +19,22 @@ the GUI `robot_voice.gui.main` (package default) and the CLI `robot_voice.main`.
 
 ## Build & run
 
-- `./build.sh` writes `release/`: `gui`, `robot-voice`, and `Voice Changer.app`
-  (icon rendered from `resources/mic.svg`, ad-hoc signed).
-- Run `release/gui` (GUI) or `release/robot-voice [SECONDS] [OUT.wav]` (CLI).
+- `./build.sh` writes `release/`: `robot-voice` and `Voice Changer.app`
+  (icon rendered from `resources/mic.svg`), signed with the identity in
+  `SIGN_IDENTITY` (ad-hoc when unset).
+- Run `release/Voice Changer.app` (GUI) or `release/robot-voice [SECONDS] [OUT.wav]` (CLI).
+
+## Release
+
+- Cut a release: `git tag v0.1.0 && git push origin v0.1.0`. CI
+  (`.github/workflows/build-release.yml`) verifies, builds, signs, notarizes,
+  and publishes a GitHub release with `Voice-Changer.dmg`, `robot-voice-macos.zip`,
+  `robot-voice`, and `SHA256SUMS.txt`. Pushes to `main` publish a `nightly`
+  prerelease instead; pull requests only verify and build ad-hoc.
+- Signing identity: repo variable `SIGN_IDENTITY` (ad-hoc when unset; export it
+  locally to sign for distribution). The certificate and notarization credentials
+  live in repo secrets. The `.app` and DMG carry notarization staples; the bare
+  CLI can't be stapled — Gatekeeper verifies it online on first launch.
 
 ## Layout
 
