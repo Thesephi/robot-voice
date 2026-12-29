@@ -1,0 +1,388 @@
+namespace robot_voice.gui
+
+// Headless regression tests for the GUI's visual layout and interaction state machine.
+//
+// These drive the real `draw` and `update` functions through `pkg/ui`'s test harness
+// (`ui.Scene` + `ui.FakeShell` + `ui.OutlineText`) — no window, no GPU, no microphone —
+// so layout and behavior regressions are caught by `blood test` alone.
+//
+// Coverage:
+//   - the record button (blob) stays centered in the viewport;
+//   - the saved toast renders its message and both action buttons, and yields the
+//     status line;
+//   - the saved-confirmation ring appears only in the JustSaved phase;
+//   - the hover-morph spring target and the record-tick audio smoothing math.
+
+/// Absolute difference between two floats, for tolerant comparisons.
+priv fn fdiff(a: f32, b: f32) -> f32 {
+    if a > b { a - b } else { b - a }
+}
+
+/// True when `a` and `b` are within `eps` of each other.
+priv fn near(a: f32, b: f32, eps: f32) -> bool {
+    fdiff(a, b) < eps
+}
+
+// ---------------------------------------------------------------------------
+// Layout: the record button stays centered.
+// ---------------------------------------------------------------------------
+
+test "record button is centered in the viewport" {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<Msg>(480.0, 280.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(initial(), mut sh, ui.OutlineText {}, draw)
+    let ptt = ui.key("root").child("btn_area").child("wave").child("btn_wrap").child("ptt")
+    let .Some(r) = w.rect_of(ptt) else {
+        assert false
+        return
+    }
+    // The button is a fixed 150x150 disc.
+    assert near(r.w, 150.0, 0.5)
+    assert near(r.h, 150.0, 0.5)
+    // Its center sits at the viewport center (240, 140): the symmetric 16pt root
+    // padding cancels out, so centering in the padded area equals the full viewport.
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    assert near(cx, 240.0, 0.5)
+    assert near(cy, 140.0, 0.5)
+}
+
+test "blob canvas fills the 200x200 wave ring around the button" {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<Msg>(480.0, 280.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(initial(), mut sh, ui.OutlineText {}, draw)
+    let blob = ui.key("root").child("btn_area").child("wave").child("blob_canvas")
+    let .Some(r) = w.rect_of(blob) else {
+        assert false
+        return
+    }
+    assert near(r.w, 200.0, 0.5)
+    assert near(r.h, 200.0, 0.5)
+    // Concentric with the button.
+    let ptt = ui.key("root").child("btn_area").child("wave").child("btn_wrap").child("ptt")
+    let .Some(pr) = w.rect_of(ptt) else {
+        assert false
+        return
+    }
+    assert near(r.x + r.w * 0.5, pr.x + pr.w * 0.5, 0.5)
+    assert near(r.y + r.h * 0.5, pr.y + pr.h * 0.5, 0.5)
+}
+
+// ---------------------------------------------------------------------------
+// Layout: the saved toast.
+// ---------------------------------------------------------------------------
+
+test "saved toast shows its message and both action buttons" {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<Msg>(480.0, 280.0)
+    w.prefer(.Instant)
+    let s = initial()
+    s.toast_visible = true
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let pill = ui.key("root").child("toast_layer").child("toast_pill")
+    let .Some(pr) = w.rect_of(pill) else {
+        assert false
+        return
+    }
+    // The pill hugs its content and sits in the lower half of the window.
+    assert pr.w > 0.0 && pr.h > 0.0
+    assert pr.y > 140.0
+    // Both action buttons are laid out inside it.
+    let reveal = pill.child("reveal")
+    let dismiss = pill.child("dismiss")
+    let .Some(rr) = w.rect_of(reveal) else {
+        assert false
+        return
+    }
+    let .Some(dr) = w.rect_of(dismiss) else {
+        assert false
+        return
+    }
+    assert rr.w > 0.0 && rr.h > 0.0
+    assert dr.w > 0.0 && dr.h > 0.0
+    // The message text is present too.
+    assert w.rect_of(pill.child("toast_msg")) is .Some(_)
+}
+
+test "toast is absent until a take is saved" {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<Msg>(480.0, 280.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(initial(), mut sh, ui.OutlineText {}, draw)
+    let toast = ui.key("root").child("toast_layer")
+    assert w.rect_of(toast) is .None
+}
+
+test "status line yields the bottom of the screen to the toast" {
+    let status = ui.key("root").child("status_bar").child("status")
+    // Idle: the status prompt is shown.
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<Msg>(480.0, 280.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(initial(), mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(status) is .Some(_)
+    // With the toast up: the status line is hidden so the two never overlap.
+    // (A fresh scene per state — a second step on the same scene would not re-run
+    // `draw`, since no input or message asked for a new frame.)
+    let sh2 = ui.FakeShell {}
+    let w2 = ui.Scene.new<Msg>(480.0, 280.0)
+    w2.prefer(.Instant)
+    let s = initial()
+    s.toast_visible = true
+    let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw)
+    assert w2.rect_of(status) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Layout: the saved-confirmation ring.
+// ---------------------------------------------------------------------------
+
+test "saved confirmation ring appears only in the JustSaved phase" {
+    let saved = ui.key("root").child("btn_area").child("wave").child("saved_canvas")
+    // Idle: no ring.
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<Msg>(480.0, 280.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(initial(), mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(saved) is .None
+    // JustSaved: the breathing pink ring is drawn (fresh scene — see note above).
+    let sh2 = ui.FakeShell {}
+    let w2 = ui.Scene.new<Msg>(480.0, 280.0)
+    w2.prefer(.Instant)
+    let s = initial()
+    s.phase = Phase.JustSaved
+    let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw)
+    let .Some(r) = w2.rect_of(saved) else {
+        assert false
+        return
+    }
+    assert near(r.w, 200.0, 0.5)
+    assert near(r.h, 200.0, 0.5)
+}
+
+// ---------------------------------------------------------------------------
+// Pure logic: the hover-morph spring target.
+// ---------------------------------------------------------------------------
+
+test "blob morph target is armed only when hovered and idle" {
+    let s = initial()
+    // Idle, not hovered: calm base shape.
+    assert near(blob_morph_target(s), 0.0, 0.0001)
+    // Idle, hovered: morph toward the random hover shape.
+    s.hovered = true
+    assert near(blob_morph_target(s), 1.0, 0.0001)
+    // Hovered but recording: the voice drives the blob, not the hover morph.
+    s.phase = Phase.Recording
+    assert near(blob_morph_target(s), 0.0, 0.0001)
+    // Not hovered, recording: still calm.
+    s.hovered = false
+    assert near(blob_morph_target(s), 0.0, 0.0001)
+}
+
+// ---------------------------------------------------------------------------
+// Pure logic: the record-tick audio smoothing.
+// ---------------------------------------------------------------------------
+
+test "record level swells fast and settles slow" {
+    let s = initial()
+    // A loud input (raw RMS clamps to 1.0) attacks quickly: 0 + (1-0)*0.4 = 0.4.
+    record_tick(mut s, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert near(s.audio_level, 0.4, 0.001)
+    // Silence releases slowly: 0.4 + (0-0.4)*0.12 = 0.352.
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert near(s.audio_level, 0.352, 0.001)
+    // The release step is much smaller than the attack step — the blob settles
+    // back gradually instead of snapping.
+    assert s.audio_level > 0.3
+}
+
+test "record bands normalize into a spectral balance" {
+    let s = initial()
+    // Bass-only input: the low band is pushed toward 1.0, the others toward 0.
+    record_tick(mut s, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+    assert s.band0 > s.band1
+    assert s.band0 > s.band2
+    assert s.band0 > 0.34
+    // A fresh state with equal bands stays balanced around a third each.
+    let e = initial()
+    record_tick(mut e, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0)
+    assert near(e.band0, e.band1, 0.02)
+    assert near(e.band1, e.band2, 0.02)
+}
+
+test "record pitch holds through unvoiced gaps" {
+    let s = initial()
+    // First voiced estimate snaps in (no previous value to smooth from).
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 200.0, 0.0)
+    assert near(s.pitch, 200.0, 0.001)
+    // An unvoiced gap (pitch 0) holds the last value instead of snapping to zero.
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert near(s.pitch, 200.0, 0.001)
+    // A new voiced estimate smooths toward it: 200 + (150-200)*0.24 = 188.
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 150.0, 0.0)
+    assert near(s.pitch, 188.0, 0.001)
+}
+
+test "record onset passes through directly" {
+    let s = initial()
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5)
+    assert near(s.onset, 0.5, 0.001)
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert near(s.onset, 0.0, 0.001)
+}
+
+// ---------------------------------------------------------------------------
+// State machine: the `update` handler, driven directly with real channels.
+//
+// `update` borrows the worker's result receiver and command sink, so each test
+// stands up a pair of channels, drives messages through the handler, and releases
+// the linear handles the same way `main` does.
+// ---------------------------------------------------------------------------
+
+test "hover enter and leave drive the blob morph state" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        let seed0 = s.blob_seed
+        // Enter: arm the morph and re-roll the target shape.
+        update(mut s, Msg.HoverSet { hovered: true }, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.hovered
+        assert s.blob_seed == seed0 + 1
+        // Repeated moves while already hovered are collapsed: no re-roll.
+        update(mut s, Msg.HoverSet { hovered: true }, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.blob_seed == seed0 + 1
+        // Leave: disarm the morph.
+        update(mut s, Msg.HoverSet { hovered: false }, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.hovered
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+test "a full take runs press, release, save, toast, and timer cleanup" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        // Press starts a take.
+        update(mut s, Msg.Press, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.Recording
+        assert s.status == ""
+        // Release stops it and moves to processing.
+        update(mut s, Msg.Release, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.Processing
+        // The worker saves the take; the next tick picks the result up and raises
+        // the toast.
+        let _ = res_ch.send(Outcome.Saved)
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.JustSaved
+        assert s.toast_visible
+        assert s.saved_gen == 1
+        // The flash timer settles the button back to idle.
+        update(mut s, Msg.FlashDone { gen: 1 }, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.Idle
+        assert s.status == "Hold to talk"
+        // The toast timer auto-dismisses the toast.
+        update(mut s, Msg.ToastTimeout { gen: 1 }, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.toast_visible
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+test "stale flash and toast timers from an earlier take are ignored" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        s.phase = Phase.JustSaved
+        s.saved_gen = 1
+        s.toast_visible = true
+        // A timer from an earlier take (gen 999) must change nothing.
+        update(mut s, Msg.FlashDone { gen: 999 }, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.JustSaved
+        update(mut s, Msg.ToastTimeout { gen: 999 }, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.toast_visible
+        // The current take's timers (gen 1) apply.
+        update(mut s, Msg.FlashDone { gen: 1 }, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.Idle
+        update(mut s, Msg.ToastTimeout { gen: 1 }, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.toast_visible
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+test "a failed outcome returns to idle with an error message" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        s.phase = Phase.Processing
+        let _ = res_ch.send(Outcome.MicFailed)
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.Idle
+        assert s.status == "Microphone capture failed"
+        assert !s.toast_visible
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+test "reveal and dismiss hide the toast" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        // Reveal hides the toast (and would ask the worker to open Finder).
+        s.toast_visible = true
+        update(mut s, Msg.Reveal, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.toast_visible
+        assert s.status == "Hold to talk"
+        // Dismiss hides the toast too.
+        s.toast_visible = true
+        update(mut s, Msg.DismissToast, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.toast_visible
+        assert s.status == "Hold to talk"
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
