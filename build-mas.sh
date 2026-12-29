@@ -57,7 +57,16 @@ rm -rf "$ICONSET"
 APP="$REL/Voice Changer.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-blood build -o "$APP/Contents/MacOS/VoiceChanger"
+# Universal binary: App Store validation rejects arm64-only bundles unless the
+# deployment target is >= 12.0; Blood's own floor is 15.0 anyway, so build both
+# slices explicitly (host-independent) and lipo them together.
+SLICES="$REL/.slices"
+rm -rf "$SLICES"; mkdir -p "$SLICES"
+blood build --target macos-arm64 -o "$SLICES/VoiceChanger-arm64"
+blood build --target macos-x64   -o "$SLICES/VoiceChanger-x86_64"
+lipo -create "$SLICES/VoiceChanger-arm64" "$SLICES/VoiceChanger-x86_64" \
+    -output "$APP/Contents/MacOS/VoiceChanger"
+rm -rf "$SLICES"
 chmod +x "$APP/Contents/MacOS/VoiceChanger"
 cp "$REL/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
@@ -94,7 +103,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>LSMinimumSystemVersion</key>
-    <string>10.13</string>
+    <string>15.0</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key>
@@ -104,6 +113,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# App Store processing rejects any file carrying com.apple.quarantine
+# (ITMS-91109); files copied in from Downloads/Desktop inherit it.
+xattr -cr "$APP"
 
 # --- Sign with the MAS identity + sandbox entitlements ---------------------
 codesign --force --options runtime --timestamp \
