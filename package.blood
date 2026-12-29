@@ -11,6 +11,9 @@ Package {
     entry: "robot_voice.gui.main"
     deps: [
         Dep { name: "audio", source: .Blood, caps: [.Fs] }
+        // gui.blood uses motion.MORPH for the blob spring; 0.0.26 refuses
+        // undeclared package refs even when another dep pulls them in.
+        Dep { name: "motion", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
