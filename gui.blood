@@ -194,7 +194,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         Phase.Idle => ui.Color.srgb(64, 64, 72, 1.0)
         Phase.Recording => ui.Color.srgb(253, 71, 96, 1.0)
         Phase.Processing => ui.Color.srgb(64, 64, 72, 1.0)
-        Phase.JustSaved => ui.Color.srgb(255, 0, 102, 1.0)
+        Phase.JustSaved => ui.Color.srgb(253, 71, 96, 1.0)
     }
     // Root is a stack so the status line can overlay the viewport bottom without
     // claiming layout space — that keeps the button centered against the full
@@ -250,8 +250,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     // Pink ring that breathes (opacity pulses) as the success confirmation.
                     v.canvas("saved_canvas", ui.Size { w: 200.0, h: 200.0 }, |mut c, _| {
                         let center = ui.canvas.Pt.new(100.0, 100.0)
-                        let faint = ui.Color.srgb(255, 0, 102, 0.22)
-                        let accent = ui.Color.srgb(255, 0, 102, 1.0)
+                        let faint = ui.Color.srgb(253, 71, 96, 0.22)
+                        let accent = ui.Color.srgb(253, 71, 96, 1.0)
                         let track = ui.canvas.StrokeStyle { width: 3.0, ink: faint, caps: ui.CAP_ROUND }
                         c.arc(center, 86.0, 0.0, 6.2831853, track)
                         let pulse = ui.canvas.StrokeStyle { width: 5.0, ink: accent, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Breathe { period_ns: 700000000u64, low: 0.3 } }
@@ -301,7 +301,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     shadow_alpha: 0.35
                 })
                 v.row("toast_pill", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: pill_st }) { mut v =>
-                    v.system_symbol("toast_check", "checkmark.fill", 15.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(255, 0, 102, 1.0) })
+                    v.system_symbol("toast_check", "checkmark.fill", 15.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(253, 71, 96, 1.0) })
                     let toast_text: str = "Saved "
                     toast_text.push(OUT_NAME)
                     let msg_st = v.style(ui.Style { color: .Some(ui.Color.srgb(235, 235, 240, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
