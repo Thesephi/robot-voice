@@ -1,0 +1,12 @@
+namespace robot_voice
+
+/// Native window state queries (macOS only).
+pub extern service Fullscreen {
+    /// Returns 1 when the app's key window is in native macOS full screen,
+    /// 0 otherwise. The engine's `cmds.fullscreen()` is a blind toggle and
+    /// never reports transitions made with the green button or Ctrl+Cmd+F,
+    /// so the GUI queries this before exiting. Must be called from the UI
+    /// thread (AppKit requirement).
+    @target(os: "macos")
+    fn is_fullscreen() -> i64 = "robot_is_fullscreen";
+}

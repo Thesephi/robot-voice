@@ -48,6 +48,7 @@ pub enum Msg {
     HoverSet { hovered: bool }
     FlashDone { gen: u64 }
     ToastTimeout { gen: u64 }
+    EscapePressed
 }
 
 /// Command sent to the worker when a take starts.
@@ -204,6 +205,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         // morph, so the button column itself stays transparent and only carries the
         // icon. `bg` (the phase color) is handed to the blob as its fill.
         let st = v.style(ui.Style { corners: ui.CornerShape.Circle })
+        // Escape exits full screen, but only when the window is actually in it —
+        // the engine's fullscreen command is a blind toggle, so the handler
+        // checks the real state via the FFI query first.
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapePressed)
         // Status layer (declared first = behind): pinned to the viewport bottom.
         // Hidden while the toast is up so the two never overlap.
         v.col("status_bar", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
@@ -375,7 +380,7 @@ pub fn record_tick(mut s: State, level: f32, bl: f32, bm: f32, bh: f32, p: f32, 
 /// saved toast and its timers) can be driven headlessly in tests. `res_rx` carries the
 /// worker's outcome and `cmd_sink` carries commands back to it; both are borrowed, not
 /// consumed, so the handler can run once per message.
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: std.sync.Receiver<Outcome>, mut cmd_sink: std.sync.Sink<Cmd>) needs { robot_voice.Mic } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: std.sync.Receiver<Outcome>, mut cmd_sink: std.sync.Sink<Cmd>) needs { robot_voice.Mic, robot_voice.Fullscreen } {
     match move msg {
         Msg.Press => {
             if s.phase == Phase.Idle || s.phase == Phase.JustSaved {
@@ -455,11 +460,19 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
                 s.hovered = false
             }
         }
+        Msg.EscapePressed => {
+            // `cmds.fullscreen()` toggles blindly and the user can enter or
+            // leave full screen with the green button or Ctrl+Cmd+F without
+            // the app seeing it, so ask AppKit for the real state first.
+            if robot_voice.Fullscreen.is_fullscreen() != 0 {
+                cmds.fullscreen()
+            }
+        }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, robot_voice.Mic, robot_voice.Paths, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { std.sys.Host, robot_voice.Mic, robot_voice.Paths, robot_voice.Fullscreen, std.tasks.PoolTasks, ui.WindowHost } {
         // Resolve where takes are saved: next to the executable, unless the
         // binary is running from Blood's build cache (`blood run`), in which
         // case fall back to the current directory.
