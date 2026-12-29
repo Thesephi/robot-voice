@@ -242,7 +242,7 @@ test "record onset passes through directly" {
 // ---------------------------------------------------------------------------
 
 test "hover enter and leave drive the blob morph state" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
@@ -270,7 +270,7 @@ test "hover enter and leave drive the blob morph state" {
 }
 
 test "a full take runs press, release, save, toast, and timer cleanup" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
@@ -286,7 +286,7 @@ test "a full take runs press, release, save, toast, and timer cleanup" {
         assert s.phase == Phase.Processing
         // The worker saves the take; the next tick picks the result up and raises
         // the toast.
-        let _ = res_ch.send(Outcome.Saved)
+        let _ = res_ch.send(Outcome.Saved { path: "/tmp/robot_voice.wav" })
         update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
         assert s.phase == Phase.JustSaved
         assert s.toast_visible
@@ -308,7 +308,7 @@ test "a full take runs press, release, save, toast, and timer cleanup" {
 }
 
 test "stale flash and toast timers from an earlier take are ignored" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
@@ -338,7 +338,7 @@ test "stale flash and toast timers from an earlier take are ignored" {
 }
 
 test "a failed outcome returns to idle with an error message" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
@@ -361,7 +361,7 @@ test "a failed outcome returns to idle with an error message" {
 }
 
 test "reveal and dismiss hide the toast" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
@@ -378,6 +378,50 @@ test "reveal and dismiss hide the toast" {
         update(mut s, Msg.DismissToast, mut cmds, mut res_rx, mut cmd_sink)
         assert !s.toast_visible
         assert s.status == "Hold to talk"
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+test "toast and flash lifetimes follow the wall-clock deadline, not timer messages" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        s.phase = Phase.Processing
+        // Move the sim clock off zero so the anchored deadline is observable.
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        // The worker saves the take; the tick raises the toast and anchors the
+        // deadline to the wall clock. The first take's tick chain ran the modal
+        // picker, so `cmds.after` timers anchored to it would fire instantly and
+        // hide the toast before it rendered — the deadline must live in the state.
+        let _ = res_ch.send(Outcome.Saved { path: "/tmp/robot_voice.wav" })
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.JustSaved
+        assert s.toast_visible
+        assert s.saved_at_ns != 0
+        // A tick before the flash deadline keeps the ring up and re-arms the
+        // deadline driver.
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.JustSaved
+        assert s.toast_visible
+        // Past the flash deadline the ring settles, but the toast stays up.
+        std.sys.Clock.Test.advance(std.time.millis(FLASH_MS))
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.Idle
+        assert s.toast_visible
+        // Past the toast deadline the toast auto-dismisses and the driver stops.
+        std.sys.Clock.Test.advance(std.time.millis(TOAST_MS))
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.toast_visible
+        assert s.saved_at_ns == 0
         std.sync.Channel.close(cmd_ch)
         std.sync.Channel.close(res_ch)
         std.sync.Channel.release(move cmd_ch)

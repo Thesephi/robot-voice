@@ -60,12 +60,15 @@ pub enum Cmd {
 }
 
 /// Outcome reported by the worker after a take.
-@derive(Copy)
 pub enum Outcome {
-    Saved
+    /// The take was written to `path` — the location the user picked in the
+    /// save dialog (or the one remembered from an earlier take).
+    Saved { path: str }
     MicFailed
     Empty
-    WriteFailed
+    WriteFailed { reason: str }
+    /// The user dismissed the save-location picker, so nothing was written.
+    Cancelled
 }
 
 @derive(Copy, Eq)
@@ -83,6 +86,14 @@ pub struct State {
     toast_visible: bool
     /// Bumped on every save so stale flash/toast timers from an earlier take are ignored.
     saved_gen: u64
+    /// Wall-clock ns when the current take was saved (0 = no toast/flash active).
+    /// Toast/flash deadlines are checked against this with a fresh clock reading,
+    /// because a tick chain that ran the modal picker carries a pre-picker
+    /// timestamp and would fire `cmds.after` timers instantly.
+    saved_at_ns: i64
+    /// File name shown in the "saved" toast: the name the user picked in the
+    /// save dialog (the default output name until the first save).
+    saved_name: str
     /// Whether the pointer is over the record button (drives the blob hover morph).
     hovered: bool
     /// Seed of the blob's hover-target shape; re-rolled on each hover-enter.
@@ -304,7 +315,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 v.row("toast_pill", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: pill_st }) { mut v =>
                     v.system_symbol("toast_check", "checkmark.fill", 15.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(253, 71, 96, 1.0) })
                     let toast_text: str = "Saved "
-                    toast_text.push(OUT_NAME)
+                    toast_text.push(s.saved_name)
                     let msg_st = v.style(ui.Style { color: .Some(ui.Color.srgb(235, 235, 240, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
                     v.text("toast_msg", toast_text, msg_st)
                     let reveal_st = v.style(ui.Style {
@@ -331,7 +342,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 /// The app's starting state: idle, prompting the user to hold to talk. Shared by
 /// `main` and the tests so both begin from the same state.
 pub fn initial() -> State {
-    State { phase: Phase.Idle, status: "Hold to talk", toast_visible: false, saved_gen: 0, hovered: false, blob_seed: 1, audio_level: 0.0, band0: 0.34, band1: 0.33, band2: 0.33, pitch: 0.0, onset: 0.0 }
+    State { phase: Phase.Idle, status: "Hold to talk", toast_visible: false, saved_gen: 0, saved_at_ns: 0, saved_name: OUT_NAME.clone(), hovered: false, blob_seed: 1, audio_level: 0.0, band0: 0.34, band1: 0.33, band2: 0.33, pitch: 0.0, onset: 0.0 }
 }
 
 /// The blob hover-morph spring's target: 1.0 (morph toward the random hover shape)
@@ -381,7 +392,7 @@ pub fn record_tick(mut s: State, level: f32, bl: f32, bm: f32, bh: f32, p: f32, 
 /// saved toast and its timers) can be driven headlessly in tests. `res_rx` carries the
 /// worker's outcome and `cmd_sink` carries commands back to it; both are borrowed, not
 /// consumed, so the handler can run once per message.
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: std.sync.Receiver<Outcome>, mut cmd_sink: std.sync.Sink<Cmd>) needs { robot_voice.Mic, robot_voice.Fullscreen } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: std.sync.Receiver<Outcome>, mut cmd_sink: std.sync.Sink<Cmd>) needs { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock } {
     match move msg {
         Msg.Press => {
             if s.phase == Phase.Idle || s.phase == Phase.JustSaved {
@@ -405,24 +416,45 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
             }
         }
         Msg.Tick => {
+            if s.saved_at_ns != 0 {
+                // Toast/flash deadlines, checked against the wall clock so a
+                // stale-anchored tick chain can neither fire them early nor
+                // lose them: the deadline lives in the state, not the timer.
+                let elapsed = std.time.wall_ns() - s.saved_at_ns
+                if s.phase == Phase.JustSaved && elapsed >= FLASH_MS * 1_000_000 {
+                    s.phase = Phase.Idle
+                    s.status = "Hold to talk"
+                }
+                if elapsed >= TOAST_MS * 1_000_000 {
+                    s.toast_visible = false
+                    s.saved_at_ns = 0
+                } else {
+                    cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+                }
+            }
             if s.phase == Phase.Processing {
                 match res_rx.try_recv() {
-                    Ok(Outcome.Saved) => {
+                    Ok(Outcome.Saved { path }) => {
                         s.saved_gen += 1
-                        let g = s.saved_gen
                         s.phase = Phase.JustSaved
                         s.status = ""
                         s.toast_visible = true
+                        s.saved_name = display_name(path)
                         // Ask the worker to play the success tick; keeping the
                         // side effect off the UI thread (and out of `update`)
                         // also keeps the state-machine tests silent.
                         let _ = cmd_sink.try_send(Cmd.PlayTick)
-                        cmds.after(std.time.millis(FLASH_MS), Msg.FlashDone { gen: g })
-                        cmds.after(std.time.millis(TOAST_MS), Msg.ToastTimeout { gen: g })
+                        // Anchor the toast/flash deadlines to the wall clock, not
+                        // to a timer chain: the first take's chain ran the modal
+                        // picker, so its timestamps predate the save by seconds
+                        // and `cmds.after` timers would fire instantly.
+                        s.saved_at_ns = std.time.wall_ns()
+                        cmds.after(std.time.millis(TICK_MS), Msg.Tick)
                     }
                     Ok(Outcome.MicFailed) => { s.status = "Microphone capture failed"; s.phase = Phase.Idle }
                     Ok(Outcome.Empty) => { s.status = "Nothing recorded — hold while talking"; s.phase = Phase.Idle }
-                    Ok(Outcome.WriteFailed) => { s.status = "Save failed"; s.phase = Phase.Idle }
+                    Ok(Outcome.WriteFailed { reason }) => { s.status = "Save failed: $reason"; s.phase = Phase.Idle }
+                    Ok(Outcome.Cancelled) => { s.status = "Save cancelled"; s.phase = Phase.Idle }
                     Err(std.sync.TryRecvError.Empty) => cmds.after(std.time.millis(TICK_MS), Msg.Tick)
                     Err(std.sync.TryRecvError.Closed) => { s.phase = Phase.Idle; s.status = "Hold to talk" }
                 }
@@ -476,35 +508,118 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, robot_voice.Mic, robot_voice.Paths, robot_voice.Fullscreen, robot_voice.Sound, std.tasks.PoolTasks, ui.WindowHost } {
-        // Resolve where takes are saved: next to the executable, unless the
-        // binary is running from Blood's build cache (`blood run`), in which
-        // case fall back to the current directory.
-        let dir_buf: Vec<u8> = Vec.filled(1024, 0)
-        let dir_len: i64 = {
-            let s = dir_buf.slice_mut(0, 1024)
-            robot_voice.Paths.exe_dir(mut s)
-        }
-        let out_path: str = {
-            let path: str = OUT_NAME.clone()
-            if dir_len > 0 {
-                let dir = std.text.from_utf8_lossy(dir_buf.view_of()[0..dir_len.to_u64()])
-                if !dir.contains("/.cache/blood/") {
-                    path = dir
-                    path.push("/")
-                    path.push(OUT_NAME)
-                }
+/// Encode the robotized take and write it to the location the user picks.
+///
+/// The picker (`SaveLocation`) is shown on every take so the user chooses the
+/// file name explicitly each time (suggested with a timestamp). Returns the
+/// outcome the UI should show.
+///
+/// Runs on the recording worker. The native picker can only run on the UI
+/// thread (it is modal and dispatches onto the main run loop, and `ui.desktop`
+/// is not a `shareable` service), so this signals `loc_req` and blocks on
+/// `loc_ch` until the UI closure has shown the panel and sent the answer back.
+priv fn save_take(move robot: Vec<f32>, loc_req: std.sync.Channel<()>, loc_ch: std.sync.Channel<robot_voice.ChooseResult>) -> Outcome needs { std.sys.Fs } {
+    // Ask the UI thread to show the picker; the user chooses the file name.
+    let _ = loc_req.send(())
+    let answer: Option<robot_voice.ChooseResult> = try { .Some(loc_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+    let dest: Option<str> = match answer {
+        .Some(robot_voice.ChooseResult.Chosen { path }) => .Some(path),
+        _ => .None,
+    }
+    match dest {
+        .None => Outcome.Cancelled,
+        .Some(path) => {
+            try {
+                let wav = audio.encode_wav_mono_i16(robot.view_of(), SR)?
+                let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, wav)?
+                Outcome.Saved { path }
+            } catch {
+                audio.Error { .. } => Outcome.WriteFailed { reason: "could not encode the audio" }
+                std.sys.IoError { kind, .. } => Outcome.WriteFailed { reason: kind.message() }
             }
-            path
         }
+    }
+}
+
+/// Zero-pad a time component to two digits ("9" -> "09").
+priv fn pad2(v: u8) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+/// The suggested take file name with a macOS-screenshot-style timestamp:
+/// "robot_voice 2024-01-15 at 10.30.45.wav". Falls back to the plain default
+/// name when the local time cannot be resolved.
+priv fn take_file_name() -> str needs { std.sys.Clock } {
+    let dt: Option<std.time.DateTime> = try { .Some(std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match dt {
+        .Some(dt) => {
+            let year = dt.date.year
+            let month = pad2(dt.date.month)
+            let day = pad2(dt.date.day)
+            let hour = pad2(dt.time.hour)
+            let minute = pad2(dt.time.minute)
+            let second = pad2(dt.time.second)
+            "robot_voice $year-$month-$day at $hour.$minute.$second.wav"
+        }
+        .None => OUT_NAME.clone()
+    }
+}
+
+/// If the recording worker is waiting for a save location, show the native
+/// picker and hand the answer back over `loc_ch`.
+///
+/// The picker is modal and may only run on the UI thread, so the worker signals
+/// `loc_req` and blocks; this is called from the `ui.app.run` closure on every
+/// message to pick the request up. Keeping it here — rather than in `update` —
+/// leaves the state machine free of native side effects. Remembering the chosen
+/// location also happens here: resolving the home directory needs `std.sys.Env`,
+/// which the recording worker may not reach.
+priv fn ask_location(mut loc_req_rx: std.sync.Receiver<()>, mut loc_sink: std.sync.Sink<robot_voice.ChooseResult>) -> bool needs { robot_voice.SaveLocation, std.sys.Clock } {
+    match loc_req_rx.try_recv() {
+        Ok(()) => {
+            let req = robot_voice.SaveRequest {
+                default_name: take_file_name(),
+                extensions: ["wav"],
+                last_directory: .None,
+            }
+            let result = robot_voice.SaveLocation.choose(move req)
+            let _ = loc_sink.try_send(result)
+            true
+        }
+        Err(_) => false
+    }
+}
+
+/// The name the "saved" toast shows for a take written to `path`: the path's
+/// last component — the name the user picked in the save dialog. Odd paths
+/// (the panel always returns a file name) fall back to the default output
+/// name rather than showing an empty toast.
+priv fn display_name(path: str) -> str {
+    try { std.path.file_name(path)? } catch { std.NotFound { .. } => OUT_NAME.clone() }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, robot_voice.Mic, robot_voice.Fullscreen, robot_voice.Sound, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, robot_voice.SaveLocation.Desktop } {
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let ui_res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let ui_cmd_sink = std.sync.Channel.sink(cmd_ch)
+        // Save-location handoff between the worker and the UI thread. The
+        // worker signals `loc_req` and blocks on `loc_ch`; the UI closure shows
+        // the native picker (UI thread only) and answers over `loc_ch`.
+        let loc_req_ch = std.sync.Channel.unbounded<()>()
+        let loc_ch = std.sync.Channel.unbounded<robot_voice.ChooseResult>()
+        let loc_req_rx = std.sync.Channel.with_receiver(loc_req_ch, |r| r.share())
+        let loc_sink = std.sync.Channel.sink(loc_ch)
         let state = initial()
         scope {
             let worker = fork {
+                // The path of the most recently saved take, for the Reveal action.
+                let last_saved: Option<str> = .None
                 loop {
                     let .Some(cmd) = next_cmd(cmd_ch) else { break }
                     match cmd {
@@ -522,14 +637,12 @@ pub fn main() -> u8 {
                             } else {
                                 buf.truncate(n.to_u64())
                                 let robot = robot_voice.robotize(buf.view_of(), SR, CARRIER_HZ)
-                                try {
-                                    let wav = audio.encode_wav_mono_i16(robot.view_of(), SR)?
-                                    std.sys.Fs.write(out_path, wav)?
-                                    Outcome.Saved
-                                } catch {
-                                    audio.Error { .. } => Outcome.WriteFailed
-                                    std.sys.IoError { .. } => Outcome.WriteFailed
-                                }
+                                save_take(move robot, loc_req_ch, loc_ch)
+                            }
+                            // Remember where this take landed so Reveal can open it.
+                            match outcome {
+                                Outcome.Saved { path } => last_saved = .Some(path.clone()),
+                                _ => {}
                             }
                             let _ = res_ch.send(outcome)
                         }
@@ -543,25 +656,47 @@ pub fn main() -> u8 {
                             // Runs on the worker so the UI loop never blocks on the spawn.
                             // Best-effort: the take is already saved, so a failed reveal
                             // just yields `false` rather than surfacing an error.
-                            let open_cmd = std.sys.command("open")
-                            std.sys.arg(mut open_cmd, "-R")
-                            std.sys.arg(mut open_cmd, out_path)
-                            let _revealed: bool = try { std.sys.Process.run_status(open_cmd)?; true } catch { std.sys.IoError { .. } => false }
+                            match last_saved {
+                                .Some(path) => {
+                                    let open_cmd = std.sys.command("open")
+                                    std.sys.arg(mut open_cmd, "-R")
+                                    std.sys.arg(mut open_cmd, path)
+                                    let _revealed: bool = try { std.sys.Process.run_status(open_cmd)?; true } catch { std.sys.IoError { .. } => false }
+                                }
+                                .None => {}
+                            }
                         }
                     }
                 }
             }
             let code = ui.app.run("Voice Changer", 480.0, 280.0, state, draw, |mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
-                update(mut s, move msg, mut cmds, mut ui_res_rx, mut ui_cmd_sink)
+                // Serve any pending save-location request first: the picker is
+                // modal and must run on this (UI) thread.
+                if ask_location(mut loc_req_rx, mut loc_sink) {
+                    // The picker ran modally inside this invocation — which can
+                    // span seconds — so re-arm the outcome poll on a fresh timer
+                    // event. Processing the take here would anchor the toast and
+                    // flash timers to the pre-picker tick, firing them instantly.
+                    cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+                } else {
+                    update(mut s, move msg, mut cmds, mut ui_res_rx, mut ui_cmd_sink)
+                }
             })
             robot_voice.Mic.quit()
             std.sync.Channel.close(cmd_ch)
             std.sync.Channel.close(res_ch)
+            // Wake the worker if it is blocked waiting for a save location.
+            std.sync.Channel.close(loc_req_ch)
+            std.sync.Channel.close(loc_ch)
             let _ = std.tasks.Task.join(move worker)
             std.sync.Channel.release(move cmd_ch)
             std.sync.Channel.release(move res_ch)
+            std.sync.Channel.release(move loc_req_ch)
+            std.sync.Channel.release(move loc_ch)
             std.sync.Sink.release(move ui_cmd_sink)
+            std.sync.Sink.release(move loc_sink)
             std.sync.Receiver.release(move ui_res_rx)
+            std.sync.Receiver.release(move loc_req_rx)
             code
         }
     }

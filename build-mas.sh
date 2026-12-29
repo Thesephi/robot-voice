@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Build the Mac App Store artifacts into release-mas/:
+#   Voice Changer.app  sandboxed app bundle, signed for Mac App Store
+#   Voice Changer.pkg  product archive for upload via Transporter
+#
+# Unlike build.sh (Developer ID, direct distribution), this build enables the
+# App Sandbox and signs with a Mac App Store distribution identity. The CLI is
+# not part of the MAS bundle.
+#
+# Env vars:
+#   MAS_SIGN_IDENTITY       codesign identity for the app (default: "Apple Distribution")
+#   MAS_PKG_SIGN_IDENTITY   codesign identity for the .pkg (default:
+#                           "3rd Party Mac Developer Installer"; productbuild
+#                           requires an installer identity, not an app one)
+#   MAS_PROVISION_PROFILE   path to a Mac App Store provisioning profile to embed
+#   MAS_SHORT_VERSION       CFBundleShortVersionString (default: 1.0)
+#   MAS_BUILD_VERSION       CFBundleVersion (default: 1; bump for every upload)
+#   MAS_SKIP_PKG            set to 1 to skip the .pkg step (local testing)
+set -euo pipefail
+cd "$(dirname "$0")"
+export PATH="$HOME/.blood/bin:$PATH"
+
+REL=release-mas
+mkdir -p "$REL"
+
+MAS_SIGN_IDENTITY="${MAS_SIGN_IDENTITY:-Apple Distribution}"
+MAS_PKG_SIGN_IDENTITY="${MAS_PKG_SIGN_IDENTITY:-3rd Party Mac Developer Installer}"
+MAS_PROVISION_PROFILE="${MAS_PROVISION_PROFILE:-}"
+MAS_SHORT_VERSION="${MAS_SHORT_VERSION:-1.0}"
+MAS_BUILD_VERSION="${MAS_BUILD_VERSION:-1}"
+MAS_SKIP_PKG="${MAS_SKIP_PKG:-0}"
+ENTITLEMENTS="resources/mas.entitlements"
+
+# --- App icon, rendered from resources/mic.svg (same pipeline as build.sh) --
+ICONSET="$REL/AppIcon.iconset"
+rm -rf "$ICONSET"
+mkdir -p "$ICONSET"
+magick -background none resources/mic.svg -resize 1024x1024 "$ICONSET/base.png"
+magick "$ICONSET/base.png" -resize 16x16   "$ICONSET/icon_16x16.png"
+magick "$ICONSET/base.png" -resize 32x32   "$ICONSET/icon_16x16@2x.png"
+magick "$ICONSET/base.png" -resize 32x32   "$ICONSET/icon_32x32.png"
+magick "$ICONSET/base.png" -resize 64x64   "$ICONSET/icon_32x32@2x.png"
+magick "$ICONSET/base.png" -resize 128x128 "$ICONSET/icon_128x128.png"
+magick "$ICONSET/base.png" -resize 256x256 "$ICONSET/icon_128x128@2x.png"
+magick "$ICONSET/base.png" -resize 256x256 "$ICONSET/icon_256x256.png"
+magick "$ICONSET/base.png" -resize 512x512 "$ICONSET/icon_256x256@2x.png"
+magick "$ICONSET/base.png" -resize 512x512 "$ICONSET/icon_512x512.png"
+cp "$ICONSET/base.png" "$ICONSET/icon_512x512@2x.png"
+iconutil -c icns "$ICONSET" -o "$REL/AppIcon.icns"
+rm -rf "$ICONSET"
+
+# --- .app bundle -----------------------------------------------------------
+APP="$REL/Voice Changer.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+blood build -o "$APP/Contents/MacOS/VoiceChanger"
+chmod +x "$APP/Contents/MacOS/VoiceChanger"
+cp "$REL/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+# Embed the Mac App Store provisioning profile when one is provided; App
+# Store validation expects the bundle to carry it.
+if [ -n "$MAS_PROVISION_PROFILE" ]; then
+    cp "$MAS_PROVISION_PROFILE" "$APP/Contents/embedded.provisionprofile"
+else
+    echo "warning: MAS_PROVISION_PROFILE not set; the bundle will ship without an embedded profile" >&2
+fi
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Voice Changer</string>
+    <key>CFBundleDisplayName</key>
+    <string>Voice Changer</string>
+    <key>CFBundleExecutable</key>
+    <string>VoiceChanger</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.voicechanger.app</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$MAS_SHORT_VERSION</string>
+    <key>CFBundleVersion</key>
+    <string>$MAS_BUILD_VERSION</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>10.13</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Voice Changer records from your microphone to apply a robot voice effect.</string>
+</dict>
+</plist>
+PLIST
+
+# --- Sign with the MAS identity + sandbox entitlements ---------------------
+codesign --force --options runtime --timestamp \
+    --entitlements "$ENTITLEMENTS" \
+    --sign "$MAS_SIGN_IDENTITY" "$APP"
+codesign --verify --strict --verbose=1 "$APP"
+
+# --- Product archive (.pkg) for Transporter --------------------------------
+# productbuild requires an installer signing identity ("3rd Party Mac Developer
+# Installer"), which is distinct from the app-signing identity.
+if [ "$MAS_SKIP_PKG" = "1" ]; then
+    echo "MAS_SKIP_PKG=1: skipping the product archive"
+else
+    productbuild --component "$APP" /Applications \
+        --sign "$MAS_PKG_SIGN_IDENTITY" \
+        "$REL/Voice Changer.pkg"
+fi
+
+rm -f "$REL/AppIcon.icns"
+
+echo "MAS artifacts in $REL/:"
+ls -la "$REL"

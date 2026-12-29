@@ -9,6 +9,7 @@
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,12 +20,18 @@
 static SystemSoundID g_tick_sound = 0;
 
 // Writes the embedded WAV to a fresh temp file and returns its path (malloc'd),
-// or NULL on failure. mkstemp creates the file uniquely with owner-only
-// permissions; it is then renamed with a .wav extension so AudioServices
-// recognises the format. The file is left on disk for the process lifetime —
-// it is tiny and /tmp is cleared at reboot.
+// or NULL on failure. The file goes in the per-user temp directory
+// (`_CS_DARWIN_USER_TEMP_DIR`), which the App Sandbox maps into the app's
+// container — unlike a hardcoded /tmp path, this stays writable under the
+// sandbox. mkstemp creates the file uniquely with owner-only permissions; it
+// is then renamed with a .wav extension so AudioServices recognises the
+// format. The file is left on disk for the process lifetime — it is tiny and
+// the temp directory is cleared periodically.
 static char *write_temp_wav(void) {
-    char tmpl[] = "/tmp/robot_voice_tick_XXXXXX";
+    char dir[PATH_MAX];
+    if (confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof(dir)) == 0) return NULL;
+    char tmpl[PATH_MAX];
+    if (snprintf(tmpl, sizeof(tmpl), "%s/robot_voice_tick_XXXXXX", dir) >= (int)sizeof(tmpl)) return NULL;
     int fd = mkstemp(tmpl);
     if (fd < 0) return NULL;
     size_t off = 0;

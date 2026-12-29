@@ -14,11 +14,24 @@ mkdir -p "$REL"
 # Unset means ad-hoc ('-') — fine to run, not to distribute.
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
+# Hardened runtime and a timestamp are required for notarization and only
+# make sense with a real identity. An ad-hoc signature has no stable identity
+# for TCC to pin, and with the hardened runtime enabled macOS mutes the
+# microphone instead of erroring — takes come out as silence. So ad-hoc
+# (local) builds sign plain.
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    SIGN_FLAGS=(--force --sign -)
+else
+    # With hardened runtime, TCC silently denies microphone access (no prompt,
+    # silent audio) unless the app declares the audio-input entitlement.
+    SIGN_FLAGS=(--force --options runtime --timestamp --entitlements resources/developer.entitlements --sign "$SIGN_IDENTITY")
+fi
+
 # --- CLI executable --------------------------------------------------------
 blood build robot_voice.main -o "$REL/robot-voice"
 
-# --- Sign the standalone CLI (Developer ID + hardened runtime + timestamp) -
-codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$REL/robot-voice"
+# --- Sign the standalone CLI ------------------------------------------------
+codesign "${SIGN_FLAGS[@]}" "$REL/robot-voice"
 
 # --- App icon, rendered from resources/mic.svg -----------------------------
 ICONSET="$REL/AppIcon.iconset"
@@ -78,7 +91,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+codesign "${SIGN_FLAGS[@]}" "$APP"
 rm -f "$REL/AppIcon.icns"
 
 echo "Release artifacts in $REL/:"
