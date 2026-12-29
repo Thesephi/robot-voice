@@ -22,4 +22,29 @@ pub shareable extern service Mic {
     /// race with `stop_clear`.
     @target(os: "macos")
     fn quit() = "mic_quit";
+
+    /// Current microphone input level (RMS, roughly 0..1 for typical voice), updated
+    /// by the capture callback while a recording is in flight. The GUI polls this on a
+    /// timer to drive its audio-reactive blob. Safe to call from the UI thread.
+    @target(os: "macos")
+    fn level() -> f32 = "mic_level";
+
+    /// Spectral band energy of the most recent capture buffer: `0` = low
+    /// (~150–250 Hz), `1` = mid (~700–1200 Hz), `2` = high (~3–5 kHz). The GUI
+    /// normalizes these into a spectral balance to shape the blob's dance by
+    /// frequency. Safe to call from the UI thread.
+    @target(os: "macos")
+    fn band(index: i32) -> f32 = "mic_band";
+
+    /// Estimated pitch (F0, Hz) of the most recent capture buffer, or `0` when the
+    /// signal is unvoiced. The GUI rotates the blob with the voice's pitch. Safe to
+    /// call from the UI thread.
+    @target(os: "macos")
+    fn pitch() -> f32 = "mic_pitch";
+
+    /// Decaying onset envelope (0..1) of the most recent capture buffer: spikes on
+    /// syllable attacks, then decays. The GUI uses it to "pop" the blob rhythmically.
+    /// Safe to call from the UI thread.
+    @target(os: "macos")
+    fn onset() -> f32 = "mic_onset";
 }

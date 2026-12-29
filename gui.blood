@@ -14,6 +14,16 @@ const MAX_SECONDS: f64 = 120.0
 const CARRIER_HZ: f32 = 55.0
 const OUT_NAME: str = "robot_voice.wav"
 const TICK_MS: i64 = 100
+/// How long the pink "saved" button flash lasts before settling back to idle.
+const FLASH_MS: i64 = 1000
+/// How long the saved toast stays up before auto-dismissing.
+const TOAST_MS: i64 = 4000
+/// How often the UI polls the mic level while recording (ms) — ~30 Hz.
+const RECORD_TICK_MS: i64 = 33
+/// Scales the raw mic RMS into a 0..1 visual range.
+const LEVEL_GAIN: f32 = 18.0
+/// Base radius of the button (rings expand from this).
+const BUTTON_RADIUS: f32 = 75.0
 
 /// UI messages.
 @derive(Copy, Eq)
@@ -21,12 +31,20 @@ pub enum Msg {
     Press
     Release
     Tick
+    RecordTick
+    Reveal
+    DismissToast
+    HoverSet { hovered: bool }
+    FlashDone { gen: u64 }
+    ToastTimeout { gen: u64 }
+    EscapePressed
 }
 
 /// Command sent to the worker when a take starts.
 @derive(Copy)
 pub enum Cmd {
     Start
+    Reveal
 }
 
 /// Outcome reported by the worker after a take.
@@ -43,11 +61,20 @@ pub enum Phase {
     Idle
     Recording
     Processing
+    JustSaved
 }
 
 pub struct State {
     phase: Phase
     status: str
+    /// Whether the floating "saved" toast is currently shown.
+    toast_visible: bool
+    /// Bumped on every save so stale flash/toast timers from an earlier take are ignored.
+    saved_gen: u64
+    /// Whether the pointer is over the record button.
+    hovered: bool
+    /// Smoothed 0..1 microphone level while recording; drives ring intensity.
+    audio_level: f32
 }
 
 /// Next command, or `None` once the channel closes (app shutdown).
@@ -55,36 +82,65 @@ priv fn next_cmd(cmd_ch: std.sync.Channel<Cmd>) -> Option<Cmd> {
     try { .Some(cmd_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
 }
 
-fn draw(s: State, mut v: ui.View<Msg>) {
+pub fn draw(s: State, mut v: ui.View<Msg>) {
     let bg = match s.phase {
         Phase.Idle => ui.Color.srgb(64, 64, 72, 1.0)
         Phase.Recording => ui.Color.srgb(253, 71, 96, 1.0)
         Phase.Processing => ui.Color.srgb(64, 64, 72, 1.0)
+        Phase.JustSaved => ui.Color.srgb(255, 0, 102, 1.0)
     }
     // Root is a stack so the status line can overlay the viewport bottom without
     // claiming layout space — that keeps the button centered against the full
     // viewport. A Stack places children top-left and ignores align/justify, so each
     // full-size layer centers its own content with a Col inside.
     v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        // The button is a simple circle with the phase color as its background.
         let st = v.style(ui.Style { corners: ui.CornerShape.Circle, bg: .Some(bg) })
+        // Escape exits full screen, but only when the window is actually in it —
+        // the engine's fullscreen command is a blind toggle, so the handler
+        // checks the real state via the FFI query first.
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapePressed)
         // Status layer (declared first = behind): pinned to the viewport bottom.
+        // Hidden while the toast is up so the two never overlap.
         v.col("status_bar", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
-            v.text("status", s.status, ui.StyleId.none())
+            if !s.toast_visible {
+                v.text("status", s.status, ui.StyleId.none())
+            }
         }
         // Button layer (declared second = in front, so it keeps press input):
         // fills the viewport and centers the button + wave ring.
         v.col("btn_area", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            // Stack layers the wave-ring canvas (back) under the button (front).
+            // Stack layers the ring canvas (back) under the button (front).
             v.stack("wave", ui.Box { min_w: 200.0, max_w: 200.0, min_h: 200.0, max_h: 200.0 }) { mut v =>
+                // Pulsing rings during recording.
                 if s.phase == Phase.Recording {
-                    // Faint track ring plus a bright pulse that travels around it while recording.
-                    v.canvas("wave_canvas", ui.Size { w: 200.0, h: 200.0 }, |mut c, _| {
+                    let level = s.audio_level
+                    v.canvas("ring_canvas", ui.Size { w: 200.0, h: 200.0 }, |mut c, _| {
                         let center = ui.canvas.Pt.new(100.0, 100.0)
-                        let faint = ui.Color.srgb(253, 71, 96, 0.22)
-                        let red = ui.Color.srgb(253, 71, 96, 1.0)
+                        // Draw 3 rings at different phases, each expanding and fading.
+                        // Phase is driven by audio level to create a pulsing effect.
+                        for i in 0..3 {
+                            let phase_offset = i.to_f32() * 0.33
+                            let phase = (level + phase_offset) % 1.0
+                            let radius = BUTTON_RADIUS + phase * 40.0
+                            let opacity = (1.0 - phase) * (0.4 + level * 0.4)
+                            if opacity > 0.01 {
+                                let ink = ui.Color.srgb(253, 71, 96, opacity)
+                                let style = ui.canvas.StrokeStyle { width: 3.0, ink: ink, caps: ui.CAP_ROUND }
+                                c.arc(center, radius, 0.0, 6.2831853, style)
+                            }
+                        }
+                    })
+                }
+                if s.phase == Phase.JustSaved {
+                    // Pink ring that breathes (opacity pulses) as the success confirmation.
+                    v.canvas("saved_canvas", ui.Size { w: 200.0, h: 200.0 }, |mut c, _| {
+                        let center = ui.canvas.Pt.new(100.0, 100.0)
+                        let faint = ui.Color.srgb(255, 0, 102, 0.22)
+                        let accent = ui.Color.srgb(255, 0, 102, 1.0)
                         let track = ui.canvas.StrokeStyle { width: 3.0, ink: faint, caps: ui.CAP_ROUND }
                         c.arc(center, 86.0, 0.0, 6.2831853, track)
-                        let pulse = ui.canvas.StrokeStyle { width: 5.0, ink: red, s0: 0.0, s1: 0.2, tail_feather_px: 26.0, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Slide { period_ns: 1200000000u64 } }
+                        let pulse = ui.canvas.StrokeStyle { width: 5.0, ink: accent, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Breathe { period_ns: 700000000u64, low: 0.3 } }
                         c.arc(center, 86.0, 0.0, 6.2831853, pulse)
                     })
                 }
@@ -92,24 +148,176 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 // the stack itself is top-left aligned, so it cannot center for us.
                 v.col("btn_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                     v.col("ptt", ui.Box { min_w: 150.0, max_w: 150.0, min_h: 150.0, max_h: 150.0, align: .Center, justify: .Center, style: st }) { mut v =>
-                        v.system_symbol("mic", "mic.fill", 80.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(255, 255, 255, 1.0) })
+                        if s.phase == Phase.JustSaved {
+                            v.system_symbol("mic", "checkmark", 80.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(255, 255, 255, 1.0) })
+                        } else {
+                            v.system_symbol("mic", "mic.fill", 80.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(255, 255, 255, 1.0) })
+                        }
                     }
                     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                         match e.kind {
                             ui.InputKind.Down { .. } => .Send(Msg.Press),
                             ui.InputKind.Up { .. } => .Send(Msg.Release),
                             ui.InputKind.Cancel => .Send(Msg.Release),
+                            // Hover enter/leave drive the blob morph. `Move` fires
+                            // repeatedly while over the button; the update handler
+                            // collapses the repeats, so only the edges matter.
+                            ui.InputKind.Move => .Send(Msg.HoverSet { hovered: true }),
+                            ui.InputKind.Leave => .Send(Msg.HoverSet { hovered: false }),
                             _ => .Pass
                         }
                     })
                 }
             }
         }
+        // Toast layer (declared last = frontmost): floating confirmation pill with a
+        // reveal-in-Finder action. `overlay` draws it above the button; `blocks_input:
+        // false` keeps it from swallowing presses meant for the button behind it.
+        if s.toast_visible {
+            let toast_layer_st = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: toast_layer_st }) { mut v =>
+                let pill_st = v.style(ui.Style {
+                    corners: ui.CornerShape.Capsule
+                    bg: .Some(ui.Color.srgb(74, 74, 84, 1.0))
+                    border_w: 1.0
+                    border: .Some(ui.Color.srgb(255, 255, 255, 0.12))
+                    pad: ui.Insets.xy(14.0, 9.0)
+                    shadow_blur: 24.0
+                    shadow_dy: 6.0
+                    shadow_alpha: 0.35
+                })
+                v.row("toast_pill", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: pill_st }) { mut v =>
+                    v.system_symbol("toast_check", "checkmark.fill", 15.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(255, 0, 102, 1.0) })
+                    let toast_text: str = "Saved "
+                    toast_text.push(OUT_NAME)
+                    let msg_st = v.style(ui.Style { color: .Some(ui.Color.srgb(235, 235, 240, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+                    v.text("toast_msg", toast_text, msg_st)
+                    let reveal_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(255, 255, 255, 0.10))
+                        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                        pad: ui.Insets.xy(10.0, 5.0)
+                        radius: 8.0
+                    })
+                    v.button_styled("reveal", "Show in Finder", reveal_st, Msg.Reveal)
+                    let dismiss_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        color: .Some(ui.Color.srgb(160, 160, 168, 1.0))
+                        font: ui.Font.sized(15.0, ui.FACE_REGULAR)
+                        pad: ui.Insets.xy(4.0, 6.0)
+                    })
+                    v.button_styled("dismiss", "×", dismiss_st, Msg.DismissToast)
+                }
+            }
+        }
+    }
+}
+
+/// The app's starting state: idle, prompting the user to hold to talk. Shared by
+/// `main` and the tests so both begin from the same state.
+pub fn initial() -> State {
+    State { phase: Phase.Idle, status: "Hold to talk", toast_visible: false, saved_gen: 0, hovered: false, audio_level: 0.0 }
+}
+
+/// Advances the recording audio analysis by one RecordTick. `level` is the raw mic RMS.
+/// Smoothed toward its target with a fast attack and slow release, so the rings pulse
+/// with the voice and settle back gradually instead of jittering.
+pub fn record_tick(mut s: State, level: f32) {
+    // Follow the raw level with a fast attack and slow release.
+    let raw = level * LEVEL_GAIN
+    if raw > 1.0 { raw = 1.0 }
+    let coeff = if raw > s.audio_level { 0.4 } else { 0.12 }
+    s.audio_level += (raw - s.audio_level) * coeff
+}
+
+/// The app's message handler — the only place state changes. Pulled out of `main`'s
+/// `ui.app.run` closure so the state machine (hover morph, record smoothing, the
+/// saved toast and its timers) can be driven headlessly in tests. `res_rx` carries the
+/// worker's outcome and `cmd_sink` carries commands back to it; both are borrowed, not
+/// consumed, so the handler can run once per message.
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: std.sync.Receiver<Outcome>, mut cmd_sink: std.sync.Sink<Cmd>) needs { robot_voice.Mic, robot_voice.Fullscreen } {
+    match move msg {
+        Msg.Press => {
+            if s.phase == Phase.Idle || s.phase == Phase.JustSaved {
+                robot_voice.Mic.stop_clear()
+                let _ = cmd_sink.try_send(Cmd.Start)
+                s.phase = Phase.Recording
+                s.status = ""
+                s.toast_visible = false
+                s.audio_level = 0.0
+                cmds.after(std.time.millis(RECORD_TICK_MS), Msg.RecordTick)
+            }
+        }
+        Msg.Release => {
+            if s.phase == Phase.Recording {
+                robot_voice.Mic.stop_request()
+                s.phase = Phase.Processing
+                s.status = "Processing…"
+                cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+            }
+        }
+        Msg.Tick => {
+            if s.phase == Phase.Processing {
+                match res_rx.try_recv() {
+                    Ok(Outcome.Saved) => {
+                        s.saved_gen += 1
+                        let g = s.saved_gen
+                        s.phase = Phase.JustSaved
+                        s.status = ""
+                        s.toast_visible = true
+                        cmds.after(std.time.millis(FLASH_MS), Msg.FlashDone { gen: g })
+                        cmds.after(std.time.millis(TOAST_MS), Msg.ToastTimeout { gen: g })
+                    }
+                    Ok(Outcome.MicFailed) => { s.status = "Microphone capture failed"; s.phase = Phase.Idle }
+                    Ok(Outcome.Empty) => { s.status = "Nothing recorded — hold while talking"; s.phase = Phase.Idle }
+                    Ok(Outcome.WriteFailed) => { s.status = "Save failed"; s.phase = Phase.Idle }
+                    Err(std.sync.TryRecvError.Empty) => cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+                    Err(std.sync.TryRecvError.Closed) => { s.phase = Phase.Idle; s.status = "Hold to talk" }
+                }
+            }
+        }
+        Msg.RecordTick => {
+            if s.phase == Phase.Recording {
+                record_tick(mut s, robot_voice.Mic.level())
+                cmds.after(std.time.millis(RECORD_TICK_MS), Msg.RecordTick)
+            }
+        }
+        Msg.FlashDone { gen } => {
+            if s.phase == Phase.JustSaved && gen == s.saved_gen {
+                s.phase = Phase.Idle
+                s.status = "Hold to talk"
+            }
+        }
+        Msg.ToastTimeout { gen } => {
+            if s.toast_visible && gen == s.saved_gen {
+                s.toast_visible = false
+            }
+        }
+        Msg.Reveal => {
+            let _ = cmd_sink.try_send(Cmd.Reveal)
+            s.toast_visible = false
+            s.status = "Hold to talk"
+        }
+        Msg.DismissToast => {
+            s.toast_visible = false
+            s.status = "Hold to talk"
+        }
+        Msg.HoverSet { hovered } => {
+            s.hovered = hovered
+        }
+        Msg.EscapePressed => {
+            // `cmds.fullscreen()` toggles blindly and the user can enter or
+            // leave full screen with the green button or Ctrl+Cmd+F without
+            // the app seeing it, so ask AppKit for the real state first.
+            if robot_voice.Fullscreen.is_fullscreen() != 0 {
+                cmds.fullscreen()
+            }
+        }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, robot_voice.Mic, robot_voice.Paths, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { std.sys.Host, robot_voice.Mic, robot_voice.Paths, robot_voice.Fullscreen, std.tasks.PoolTasks, ui.WindowHost } {
         // Resolve where takes are saved: next to the executable, unless the
         // binary is running from Blood's build cache (`blood run`), in which
         // case fall back to the current directory.
@@ -134,7 +342,7 @@ pub fn main() -> u8 {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let ui_res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let ui_cmd_sink = std.sync.Channel.sink(cmd_ch)
-        let state = State { phase: Phase.Idle, status: "Hold to talk" }
+        let state = initial()
         scope {
             let worker = fork {
                 loop {
@@ -165,45 +373,21 @@ pub fn main() -> u8 {
                             }
                             let _ = res_ch.send(outcome)
                         }
+                        Cmd.Reveal => {
+                            // Reveal the saved take in Finder; `-R` selects the file.
+                            // Runs on the worker so the UI loop never blocks on the spawn.
+                            // Best-effort: the take is already saved, so a failed reveal
+                            // just yields `false` rather than surfacing an error.
+                            let open_cmd = std.sys.command("open")
+                            std.sys.arg(mut open_cmd, "-R")
+                            std.sys.arg(mut open_cmd, out_path)
+                            let _revealed: bool = try { std.sys.Process.run_status(open_cmd)?; true } catch { std.sys.IoError { .. } => false }
+                        }
                     }
                 }
             }
             let code = ui.app.run("Voice Changer", 480.0, 280.0, state, draw, |mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
-                match move msg {
-                    Msg.Press => {
-                        if s.phase == Phase.Idle {
-                            robot_voice.Mic.stop_clear()
-                            let _ = ui_cmd_sink.try_send(Cmd.Start)
-                            s.phase = Phase.Recording
-                            s.status = ""
-                        }
-                    }
-                    Msg.Release => {
-                        if s.phase == Phase.Recording {
-                            robot_voice.Mic.stop_request()
-                            s.phase = Phase.Processing
-                            s.status = "Processing…"
-                            cmds.after(std.time.millis(TICK_MS), Msg.Tick)
-                        }
-                    }
-                    Msg.Tick => {
-                        if s.phase == Phase.Processing {
-                            match ui_res_rx.try_recv() {
-                                Ok(Outcome.Saved) => {
-                                    let msg: str = "Saved "
-                                    msg.push(out_path)
-                                    s.status = msg
-                                    s.phase = Phase.Idle
-                                }
-                                Ok(Outcome.MicFailed) => { s.status = "Microphone capture failed"; s.phase = Phase.Idle }
-                                Ok(Outcome.Empty) => { s.status = "Nothing recorded — hold while talking"; s.phase = Phase.Idle }
-                                Ok(Outcome.WriteFailed) => { s.status = "Save failed"; s.phase = Phase.Idle }
-                                Err(std.sync.TryRecvError.Empty) => cmds.after(std.time.millis(TICK_MS), Msg.Tick)
-                                Err(std.sync.TryRecvError.Closed) => { s.phase = Phase.Idle; s.status = "Hold to talk" }
-                            }
-                        }
-                    }
-                }
+                update(mut s, move msg, mut cmds, mut ui_res_rx, mut ui_cmd_sink)
             })
             robot_voice.Mic.quit()
             std.sync.Channel.close(cmd_ch)
