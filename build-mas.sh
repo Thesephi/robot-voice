@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Mac App Store artifacts into release-mas/:
-#   Voice Changer.app  sandboxed app bundle, signed for Mac App Store
-#   Voice Changer.pkg  product archive for upload via Transporter
+#   Robot Voice.app  sandboxed app bundle, signed for Mac App Store
+#   Robot Voice.pkg  product archive for upload via Transporter
 #
 # Unlike build.sh (Developer ID, direct distribution), this build enables the
 # App Sandbox and signs with a Mac App Store distribution identity. The CLI is
@@ -30,6 +30,9 @@ MAS_PKG_SIGN_IDENTITY="${MAS_PKG_SIGN_IDENTITY:-3rd Party Mac Developer Installe
 MAS_PROVISION_PROFILE="${MAS_PROVISION_PROFILE:-}"
 # Bundle ID must equal the MAS App ID (and the App ID in the embedded profile).
 MAS_APP_ID="${ROBOT_VOICE_APP_ID:-co.dklab.app.robotvoice}"
+# Display/bundle name. Keep in sync with the window title in gui.blood, which
+# is compiled into the binary and cannot read this variable at runtime.
+APP_NAME="${ROBOT_VOICE_APP_NAME:-Robot Voice}"
 MAS_SHORT_VERSION="${MAS_SHORT_VERSION:-1.0}"
 MAS_BUILD_VERSION="${MAS_BUILD_VERSION:-1}"
 MAS_SKIP_PKG="${MAS_SKIP_PKG:-0}"
@@ -54,7 +57,7 @@ iconutil -c icns "$ICONSET" -o "$REL/AppIcon.icns"
 rm -rf "$ICONSET"
 
 # --- .app bundle -----------------------------------------------------------
-APP="$REL/Voice Changer.app"
+APP="$REL/$APP_NAME.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Universal binary: App Store validation rejects arm64-only bundles unless the
@@ -85,9 +88,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Voice Changer</string>
+    <string>$APP_NAME</string>
     <key>CFBundleDisplayName</key>
-    <string>Voice Changer</string>
+    <string>$APP_NAME</string>
     <key>CFBundleExecutable</key>
     <string>VoiceChanger</string>
     <key>CFBundleIdentifier</key>
@@ -109,7 +112,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Voice Changer records from your microphone to apply a robot voice effect.</string>
+    <string>$APP_NAME records from your microphone to apply a robot voice effect.</string>
 </dict>
 </plist>
 PLIST
@@ -132,7 +135,7 @@ if [ "$MAS_SKIP_PKG" = "1" ]; then
 else
     productbuild --component "$APP" /Applications \
         --sign "$MAS_PKG_SIGN_IDENTITY" \
-        "$REL/Voice Changer.pkg"
+        "$REL/$APP_NAME.pkg"
 fi
 
 rm -f "$REL/AppIcon.icns"

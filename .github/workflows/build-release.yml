@@ -26,6 +26,9 @@ env:
   # Bundle ID shared by build.sh and build-mas.sh; from the ROBOT_VOICE_APP_ID
   # repository variable (build.sh falls back to the MAS App ID if unset).
   ROBOT_VOICE_APP_ID: "${{ vars.ROBOT_VOICE_APP_ID }}"
+  # Display/bundle name for build.sh and artifact naming; from the
+  # ROBOT_VOICE_APP_NAME repository variable, falling back to "Robot Voice".
+  ROBOT_VOICE_APP_NAME: "${{ vars.ROBOT_VOICE_APP_NAME || 'Robot Voice' }}"
 
 jobs:
   build:
@@ -104,11 +107,11 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-          ditto -c -k --keepParent "release/Voice Changer.app" "$RUNNER_TEMP/app.zip"
+          ditto -c -k --keepParent "release/$ROBOT_VOICE_APP_NAME.app" "$RUNNER_TEMP/app.zip"
           xcrun notarytool submit "$RUNNER_TEMP/app.zip" \
             --key "$AC_API_KEY" --key-id "$AC_API_KEY_ID" --issuer "$AC_API_ISSUER_ID" --wait
-          xcrun stapler staple "release/Voice Changer.app"
-          xcrun stapler validate "release/Voice Changer.app"
+          xcrun stapler staple "release/$ROBOT_VOICE_APP_NAME.app"
+          xcrun stapler validate "release/$ROBOT_VOICE_APP_NAME.app"
 
       # stapler cannot staple bare Mach-O binaries, so the CLI carries no ticket;
       # Gatekeeper verifies its notarization online on first launch.
@@ -125,24 +128,26 @@ jobs:
         run: |
           set -euo pipefail
           cd release
-          zip -ryX ../robot-voice-macos.zip "Voice Changer.app" robot-voice
+          zip -ryX ../robot-voice-macos.zip "$ROBOT_VOICE_APP_NAME.app" robot-voice
           cd ..
           STAGING="$RUNNER_TEMP/dmg"
           mkdir -p "$STAGING"
-          ditto "release/Voice Changer.app" "$STAGING/Voice Changer.app"
+          ditto "release/$ROBOT_VOICE_APP_NAME.app" "$STAGING/$ROBOT_VOICE_APP_NAME.app"
           ln -s /Applications "$STAGING/Applications"
-          hdiutil create -volname "Voice Changer" -srcfolder "$STAGING" \
-            -ov -format UDZO "release/Voice-Changer.dmg"
-          shasum -a 256 robot-voice-macos.zip "release/Voice-Changer.dmg" | tee SHA256SUMS.txt
+          DMG="release/${ROBOT_VOICE_APP_NAME// /-}.dmg"
+          hdiutil create -volname "$ROBOT_VOICE_APP_NAME" -srcfolder "$STAGING" \
+            -ov -format UDZO "$DMG"
+          shasum -a 256 robot-voice-macos.zip "$DMG" | tee SHA256SUMS.txt
 
       - name: Notarize and staple DMG
         if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-          xcrun notarytool submit "release/Voice-Changer.dmg" \
+          DMG="release/${ROBOT_VOICE_APP_NAME// /-}.dmg"
+          xcrun notarytool submit "$DMG" \
             --key "$AC_API_KEY" --key-id "$AC_API_KEY_ID" --issuer "$AC_API_ISSUER_ID" --wait
-          xcrun stapler staple "release/Voice-Changer.dmg"
-          xcrun stapler validate "release/Voice-Changer.dmg"
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
 
       - name: Publish release
         if: github.event_name != 'pull_request'
@@ -150,10 +155,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ASSETS=("release/Voice-Changer.dmg" robot-voice-macos.zip SHA256SUMS.txt release/robot-voice)
+          ASSETS=("release/${ROBOT_VOICE_APP_NAME// /-}.dmg" robot-voice-macos.zip SHA256SUMS.txt release/robot-voice)
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
-              --title "Voice Changer $GITHUB_REF_NAME" \
+              --title "$ROBOT_VOICE_APP_NAME $GITHUB_REF_NAME" \
               --generate-notes
           else
             gh release delete nightly --cleanup-tag --yes || true

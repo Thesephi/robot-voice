@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build the Voice Changer release artifacts into release/:
+# Build the Robot Voice release artifacts into release/:
 #   robot-voice        CLI (record until Enter, robotize, save)
-#   Voice Changer.app  macOS bundle with the mic icon (push-to-talk GUI)
+#   Robot Voice.app  macOS bundle with the mic icon (push-to-talk GUI)
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH"
@@ -17,6 +17,10 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 # Bundle ID (CFBundleIdentifier). Sourced from ROBOT_VOICE_APP_ID so the
 # Developer ID and MAS builds share one identity; defaults to the MAS App ID.
 APP_BUNDLE_ID="${ROBOT_VOICE_APP_ID:-co.dklab.app.robotvoice}"
+
+# Display/bundle name. Keep in sync with the window title in gui.blood, which
+# is compiled into the binary and cannot read this variable at runtime.
+APP_NAME="${ROBOT_VOICE_APP_NAME:-Robot Voice}"
 
 # Hardened runtime and a timestamp are required for notarization and only
 # make sense with a real identity. An ad-hoc signature has no stable identity
@@ -56,7 +60,7 @@ iconutil -c icns "$ICONSET" -o "$REL/AppIcon.icns"
 rm -rf "$ICONSET"
 
 # --- .app bundle -----------------------------------------------------------
-APP="$REL/Voice Changer.app"
+APP="$REL/$APP_NAME.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 blood build -o "$APP/Contents/MacOS/VoiceChanger"
@@ -69,9 +73,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Voice Changer</string>
+    <string>$APP_NAME</string>
     <key>CFBundleDisplayName</key>
-    <string>Voice Changer</string>
+    <string>$APP_NAME</string>
     <key>CFBundleExecutable</key>
     <string>VoiceChanger</string>
     <key>CFBundleIdentifier</key>
@@ -91,7 +95,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Voice Changer records from your microphone to apply a robot voice effect.</string>
+    <string>$APP_NAME records from your microphone to apply a robot voice effect.</string>
 </dict>
 </plist>
 PLIST

@@ -669,7 +669,10 @@ pub fn main() -> u8 {
                     }
                 }
             }
-            let code = ui.app.run("Voice Changer", 480.0, 280.0, state, draw, |mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+            // Window title: keep in sync with ROBOT_VOICE_APP_NAME (the build
+            // scripts' APP_NAME default). It is compiled in — the app cannot
+            // read the env var or Info.plist at runtime.
+            let code = ui.app.run("Robot Voice", 480.0, 280.0, state, draw, |mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
                 // Serve any pending save-location request first: the picker is
                 // modal and must run on this (UI) thread.
                 if ask_location(mut loc_req_rx, mut loc_sink) {
