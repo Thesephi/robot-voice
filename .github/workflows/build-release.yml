@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -18,6 +19,9 @@ concurrency:
 env:
   BLOOD_VERSION: "0.0.25"
   BLOOD_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+  # Pull requests verify with an ad-hoc signature (no secrets needed); main and
+  # tag builds sign with the Developer ID identity imported from secrets.
+  SIGN_IDENTITY: "${{ github.event_name == 'pull_request' && '-' || 'Developer ID Application: DKLAB COMPANY LIMITED (GPMF4LLT8N)' }}"
 
 jobs:
   build:
@@ -55,26 +59,103 @@ jobs:
       - name: Test
         run: blood test
 
+      # Signing, notarization, and publishing only run for main and tag builds;
+      # pull requests stop after the verification suite and an ad-hoc build.
+      - name: Import code signing identity
+        if: github.event_name != 'pull_request'
+        env:
+          MACOS_CERTS_P12: ${{ secrets.MACOS_CERTS_P12 }}
+          MACOS_CERTS_PASSWORD: ${{ secrets.MACOS_CERTS_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          security create-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          echo "$MACOS_CERTS_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN_PATH" -P "$MACOS_CERTS_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$MACOS_KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+      - name: Set up notarization credentials
+        if: github.event_name != 'pull_request'
+        env:
+          AC_API_KEY_P8: ${{ secrets.AC_API_KEY_P8 }}
+          AC_API_KEY_ID: ${{ secrets.AC_API_KEY_ID }}
+          AC_API_ISSUER_ID: ${{ secrets.AC_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          echo "$AC_API_KEY_P8" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          {
+            echo "AC_API_KEY=$RUNNER_TEMP/AuthKey.p8"
+            echo "AC_API_KEY_ID=$AC_API_KEY_ID"
+            echo "AC_API_ISSUER_ID=$AC_API_ISSUER_ID"
+          } >> "$GITHUB_ENV"
+
       - name: Build
         run: ./build.sh
 
-      - name: Package release zip
+      - name: Notarize and staple app
         if: github.event_name != 'pull_request'
         run: |
-          cd release
-          zip -ryX ../robot-voice-macos.zip "Voice Changer.app" gui robot-voice
-          cd ..
-          shasum -a 256 robot-voice-macos.zip | tee robot-voice-macos.zip.sha256
+          set -euo pipefail
+          ditto -c -k --keepParent "release/Voice Changer.app" "$RUNNER_TEMP/app.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/app.zip" \
+            --key "$AC_API_KEY" --key-id "$AC_API_KEY_ID" --issuer "$AC_API_ISSUER_ID" --wait
+          xcrun stapler staple "release/Voice Changer.app"
+          xcrun stapler validate "release/Voice Changer.app"
 
-      - name: Publish nightly release
+      # stapler cannot staple bare Mach-O binaries, so the CLI carries no ticket;
+      # Gatekeeper verifies its notarization online on first launch.
+      - name: Notarize CLI
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          ditto -c -k release/robot-voice "$RUNNER_TEMP/robot-voice.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/robot-voice.zip" \
+            --key "$AC_API_KEY" --key-id "$AC_API_KEY_ID" --issuer "$AC_API_ISSUER_ID" --wait
+
+      - name: Package release artifacts
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          cd release
+          zip -ryX ../robot-voice-macos.zip "Voice Changer.app" robot-voice
+          cd ..
+          STAGING="$RUNNER_TEMP/dmg"
+          mkdir -p "$STAGING"
+          ditto "release/Voice Changer.app" "$STAGING/Voice Changer.app"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname "Voice Changer" -srcfolder "$STAGING" \
+            -ov -format UDZO "release/Voice Changer.dmg"
+          shasum -a 256 robot-voice-macos.zip "release/Voice Changer.dmg" | tee SHA256SUMS.txt
+
+      - name: Notarize and staple DMG
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          xcrun notarytool submit "release/Voice Changer.dmg" \
+            --key "$AC_API_KEY" --key-id "$AC_API_KEY_ID" --issuer "$AC_API_ISSUER_ID" --wait
+          xcrun stapler staple "release/Voice Changer.dmg"
+          xcrun stapler validate "release/Voice Changer.dmg"
+
+      - name: Publish release
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete nightly --cleanup-tag --yes || true
-          gh release create nightly \
-            --prerelease \
-            --target "$GITHUB_SHA" \
-            --title "Nightly build" \
-            --notes "Automated build of ${GITHUB_SHA:0:7} from main, published $(date -u '+%Y-%m-%d %H:%M UTC')." \
-            robot-voice-macos.zip robot-voice-macos.zip.sha256
+          set -euo pipefail
+          ASSETS=("release/Voice Changer.dmg" robot-voice-macos.zip SHA256SUMS.txt release/robot-voice)
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
+              --title "Voice Changer $GITHUB_REF_NAME" \
+              --generate-notes
+          else
+            gh release delete nightly --cleanup-tag --yes || true
+            gh release create nightly "${ASSETS[@]}" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "Nightly build" \
+              --notes "Automated build of ${GITHUB_SHA:0:7} from main, published $(date -u '+%Y-%m-%d %H:%M UTC')."
+          fi

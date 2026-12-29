@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Build the Voice Changer release artifacts into release/:
-#   gui                push-to-talk GUI
 #   robot-voice        CLI (record until Enter, robotize, save)
-#   Voice Changer.app  macOS bundle with the mic icon
+#   Voice Changer.app  macOS bundle with the mic icon (push-to-talk GUI)
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH"
@@ -10,9 +9,14 @@ export PATH="$HOME/.blood/bin:$PATH"
 REL=release
 mkdir -p "$REL"
 
-# --- Executables -----------------------------------------------------------
-blood build -o "$REL/gui"
+# Code signing identity (Developer ID Application). Override via SIGN_IDENTITY env var.
+SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: DKLAB COMPANY LIMITED (GPMF4LLT8N)}"
+
+# --- CLI executable --------------------------------------------------------
 blood build robot_voice.main -o "$REL/robot-voice"
+
+# --- Sign the standalone CLI (Developer ID + hardened runtime + timestamp) -
+codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$REL/robot-voice"
 
 # --- App icon, rendered from resources/mic.svg -----------------------------
 ICONSET="$REL/AppIcon.iconset"
@@ -36,7 +40,7 @@ rm -rf "$ICONSET"
 APP="$REL/Voice Changer.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$REL/gui" "$APP/Contents/MacOS/VoiceChanger"
+blood build -o "$APP/Contents/MacOS/VoiceChanger"
 chmod +x "$APP/Contents/MacOS/VoiceChanger"
 cp "$REL/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
@@ -72,7 +76,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-codesign --force --deep --sign - "$APP"
+codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
 rm -f "$REL/AppIcon.icns"
 
 echo "Release artifacts in $REL/:"
