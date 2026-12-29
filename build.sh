@@ -9,8 +9,10 @@ export PATH="$HOME/.blood/bin:$PATH"
 REL=release
 mkdir -p "$REL"
 
-# Code signing identity (Developer ID Application). Override via SIGN_IDENTITY env var.
-SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: DKLAB COMPANY LIMITED (GPMF4LLT8N)}"
+# Code signing identity. CI takes it from the SIGN_IDENTITY repository
+# variable; export SIGN_IDENTITY locally to sign with your Developer ID.
+# Unset means ad-hoc ('-') — fine to run, not to distribute.
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 # --- CLI executable --------------------------------------------------------
 blood build robot_voice.main -o "$REL/robot-voice"

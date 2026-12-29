@@ -20,8 +20,9 @@ env:
   BLOOD_VERSION: "0.0.25"
   BLOOD_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
   # Pull requests verify with an ad-hoc signature (no secrets needed); main and
-  # tag builds sign with the Developer ID identity imported from secrets.
-  SIGN_IDENTITY: "${{ github.event_name == 'pull_request' && '-' || 'Developer ID Application: DKLAB COMPANY LIMITED (GPMF4LLT8N)' }}"
+  # tag builds sign with the Developer ID identity from the SIGN_IDENTITY
+  # repository variable, falling back to ad-hoc if it is unset.
+  SIGN_IDENTITY: "${{ github.event_name == 'pull_request' && '-' || (vars.SIGN_IDENTITY || '-') }}"
 
 jobs:
   build:
