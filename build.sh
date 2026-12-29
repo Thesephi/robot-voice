@@ -14,6 +14,10 @@ mkdir -p "$REL"
 # Unset means ad-hoc ('-') — fine to run, not to distribute.
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
+# Bundle ID (CFBundleIdentifier). Sourced from ROBOT_VOICE_APP_ID so the
+# Developer ID and MAS builds share one identity; defaults to the MAS App ID.
+APP_BUNDLE_ID="${ROBOT_VOICE_APP_ID:-co.dklab.app.robotvoice}"
+
 # Hardened runtime and a timestamp are required for notarization and only
 # make sense with a real identity. An ad-hoc signature has no stable identity
 # for TCC to pin, and with the hardened runtime enabled macOS mutes the
@@ -59,7 +63,7 @@ blood build -o "$APP/Contents/MacOS/VoiceChanger"
 chmod +x "$APP/Contents/MacOS/VoiceChanger"
 cp "$REL/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -71,7 +75,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key>
     <string>VoiceChanger</string>
     <key>CFBundleIdentifier</key>
-    <string>com.voicechanger.app</string>
+    <string>$APP_BUNDLE_ID</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>

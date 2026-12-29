@@ -13,6 +13,8 @@
 #                           "3rd Party Mac Developer Installer"; productbuild
 #                           requires an installer identity, not an app one)
 #   MAS_PROVISION_PROFILE   path to a Mac App Store provisioning profile to embed
+#   ROBOT_VOICE_APP_ID      bundle ID; must match the MAS App ID the profile is
+#                           built for (default: co.dklab.app.robotvoice)
 #   MAS_SHORT_VERSION       CFBundleShortVersionString (default: 1.0)
 #   MAS_BUILD_VERSION       CFBundleVersion (default: 1; bump for every upload)
 #   MAS_SKIP_PKG            set to 1 to skip the .pkg step (local testing)
@@ -26,6 +28,8 @@ mkdir -p "$REL"
 MAS_SIGN_IDENTITY="${MAS_SIGN_IDENTITY:-Apple Distribution}"
 MAS_PKG_SIGN_IDENTITY="${MAS_PKG_SIGN_IDENTITY:-3rd Party Mac Developer Installer}"
 MAS_PROVISION_PROFILE="${MAS_PROVISION_PROFILE:-}"
+# Bundle ID must equal the MAS App ID (and the App ID in the embedded profile).
+MAS_APP_ID="${ROBOT_VOICE_APP_ID:-co.dklab.app.robotvoice}"
 MAS_SHORT_VERSION="${MAS_SHORT_VERSION:-1.0}"
 MAS_BUILD_VERSION="${MAS_BUILD_VERSION:-1}"
 MAS_SKIP_PKG="${MAS_SKIP_PKG:-0}"
@@ -78,7 +82,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleExecutable</key>
     <string>VoiceChanger</string>
     <key>CFBundleIdentifier</key>
-    <string>com.voicechanger.app</string>
+    <string>$MAS_APP_ID</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
