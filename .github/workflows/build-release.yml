@@ -1,6 +1,7 @@
 name: Build & Release
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
@@ -8,9 +9,11 @@ on:
 permissions:
   contents: write
 
+# One suite per ref: pushes to main serialize as before (nightly), while pull
+# requests run independently and supersede their own earlier runs.
 concurrency:
-  group: nightly-release
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   BLOOD_VERSION: "0.0.25"
@@ -41,10 +44,22 @@ jobs:
       - name: Fetch package dependencies
         run: blood pkg fetch
 
+      # Verification suite: each stage gates the next, so a typecheck, lint, or
+      # test failure stops the run before anything is built or released.
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
       - name: Build
         run: ./build.sh
 
       - name: Package release zip
+        if: github.event_name != 'pull_request'
         run: |
           cd release
           zip -ryX ../robot-voice-macos.zip "Voice Changer.app" gui robot-voice
@@ -52,6 +67,7 @@ jobs:
           shasum -a 256 robot-voice-macos.zip | tee robot-voice-macos.zip.sha256
 
       - name: Publish nightly release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
