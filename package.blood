@@ -15,9 +15,9 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: ["mic_record", "mic_stop_clear", "mic_stop_request", "mic_quit", "mic_level", "mic_band", "mic_pitch", "mic_onset", "robot_exe_dir", "robot_is_fullscreen"]
+        symbols: ["mic_record", "mic_stop_clear", "mic_stop_request", "mic_quit", "mic_level", "mic_band", "mic_pitch", "mic_onset", "robot_exe_dir", "robot_is_fullscreen", "robot_play_tick"]
         macos: Link {
-            c_sources: ["mic_capture.c", "paths.c", "fullscreen.m"]
+            c_sources: ["mic_capture.c", "paths.c", "fullscreen.m", "sound.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             frameworks: ["AudioToolbox", "CoreAudio", "CoreFoundation", "AppKit"]
         }

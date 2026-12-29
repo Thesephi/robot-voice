@@ -56,6 +56,7 @@ pub enum Msg {
 pub enum Cmd {
     Start
     Reveal
+    PlayTick
 }
 
 /// Outcome reported by the worker after a take.
@@ -412,6 +413,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
                         s.phase = Phase.JustSaved
                         s.status = ""
                         s.toast_visible = true
+                        // Ask the worker to play the success tick; keeping the
+                        // side effect off the UI thread (and out of `update`)
+                        // also keeps the state-machine tests silent.
+                        let _ = cmd_sink.try_send(Cmd.PlayTick)
                         cmds.after(std.time.millis(FLASH_MS), Msg.FlashDone { gen: g })
                         cmds.after(std.time.millis(TOAST_MS), Msg.ToastTimeout { gen: g })
                     }
@@ -472,7 +477,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, robot_voice.Mic, robot_voice.Paths, robot_voice.Fullscreen, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { std.sys.Host, robot_voice.Mic, robot_voice.Paths, robot_voice.Fullscreen, robot_voice.Sound, std.tasks.PoolTasks, ui.WindowHost } {
         // Resolve where takes are saved: next to the executable, unless the
         // binary is running from Blood's build cache (`blood run`), in which
         // case fall back to the current directory.
@@ -527,6 +532,11 @@ pub fn main() -> u8 {
                                 }
                             }
                             let _ = res_ch.send(outcome)
+                        }
+                        Cmd.PlayTick => {
+                            // Success confirmation tick; asynchronous, so the
+                            // worker never blocks on it.
+                            robot_voice.Sound.play_tick()
                         }
                         Cmd.Reveal => {
                             // Reveal the saved take in Finder; `-R` selects the file.
