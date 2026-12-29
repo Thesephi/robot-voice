@@ -28,7 +28,7 @@ jobs:
   build:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Blood toolchain
         run: |
@@ -129,17 +129,17 @@ jobs:
           ditto "release/Voice Changer.app" "$STAGING/Voice Changer.app"
           ln -s /Applications "$STAGING/Applications"
           hdiutil create -volname "Voice Changer" -srcfolder "$STAGING" \
-            -ov -format UDZO "release/Voice Changer.dmg"
-          shasum -a 256 robot-voice-macos.zip "release/Voice Changer.dmg" | tee SHA256SUMS.txt
+            -ov -format UDZO "release/Voice-Changer.dmg"
+          shasum -a 256 robot-voice-macos.zip "release/Voice-Changer.dmg" | tee SHA256SUMS.txt
 
       - name: Notarize and staple DMG
         if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-          xcrun notarytool submit "release/Voice Changer.dmg" \
+          xcrun notarytool submit "release/Voice-Changer.dmg" \
             --key "$AC_API_KEY" --key-id "$AC_API_KEY_ID" --issuer "$AC_API_ISSUER_ID" --wait
-          xcrun stapler staple "release/Voice Changer.dmg"
-          xcrun stapler validate "release/Voice Changer.dmg"
+          xcrun stapler staple "release/Voice-Changer.dmg"
+          xcrun stapler validate "release/Voice-Changer.dmg"
 
       - name: Publish release
         if: github.event_name != 'pull_request'
@@ -147,7 +147,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ASSETS=("release/Voice Changer.dmg" robot-voice-macos.zip SHA256SUMS.txt release/robot-voice)
+          ASSETS=("release/Voice-Changer.dmg" robot-voice-macos.zip SHA256SUMS.txt release/robot-voice)
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
               --title "Voice Changer $GITHUB_REF_NAME" \
