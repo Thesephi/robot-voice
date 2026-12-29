@@ -115,22 +115,25 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 // Pulsing rings during recording.
                 if s.phase == Phase.Recording {
                     let level = s.audio_level
-                    v.canvas("ring_canvas", ui.Size { w: 200.0, h: 200.0 }, |mut c, _| {
-                        let center = ui.canvas.Pt.new(100.0, 100.0)
-                        // Draw 3 rings at different phases, each expanding and fading.
-                        // Phase is driven by audio level to create a pulsing effect.
-                        for i in 0..3 {
-                            let phase_offset = i.to_f32() * 0.33
-                            let phase = (level + phase_offset) % 1.0
-                            let radius = BUTTON_RADIUS + phase * 40.0
-                            let opacity = (1.0 - phase) * (0.4 + level * 0.4)
-                            if opacity > 0.01 {
-                                let ink = ui.Color.srgb(253, 71, 96, opacity)
-                                let style = ui.canvas.StrokeStyle { width: 3.0, ink: ink, caps: ui.CAP_ROUND }
-                                c.arc(center, radius, 0.0, 6.2831853, style)
+                    // Only draw rings when there's actual audio input (above threshold).
+                    if level > 0.05 {
+                        v.canvas("ring_canvas", ui.Size { w: 200.0, h: 200.0 }, |mut c, _| {
+                            let center = ui.canvas.Pt.new(100.0, 100.0)
+                            // Draw 3 rings at different phases, each expanding and fading.
+                            // Phase is driven by audio level to create a pulsing effect.
+                            for i in 0..3 {
+                                let phase_offset = i.to_f32() * 0.33
+                                let phase = (level + phase_offset) % 1.0
+                                let radius = BUTTON_RADIUS + phase * 40.0
+                                let opacity = (1.0 - phase) * (0.4 + level * 0.4)
+                                if opacity > 0.01 {
+                                    let ink = ui.Color.srgb(253, 71, 96, opacity)
+                                    let style = ui.canvas.StrokeStyle { width: 3.0, ink: ink, caps: ui.CAP_ROUND }
+                                    c.arc(center, radius, 0.0, 6.2831853, style)
+                                }
                             }
-                        }
-                    })
+                        })
+                    }
                 }
                 if s.phase == Phase.JustSaved {
                     // Pink ring that breathes (opacity pulses) as the success confirmation.

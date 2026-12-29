@@ -55,6 +55,7 @@ test "ring canvas fills the 200x200 wave ring around the button" {
     w.prefer(.Instant)
     let s = initial()
     s.phase = Phase.Recording
+    s.audio_level = 0.5  // Above threshold so rings are drawn
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let ring = ui.key("root").child("btn_area").child("wave").child("ring_canvas")
     let .Some(r) = w.rect_of(ring) else {
