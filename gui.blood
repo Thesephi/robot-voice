@@ -18,25 +18,12 @@ const TICK_MS: i64 = 100
 const FLASH_MS: i64 = 1000
 /// How long the saved toast stays up before auto-dismissing.
 const TOAST_MS: i64 = 4000
-/// Organic blob background for the record button: base radius and the fixed seed
-/// of the calm "resting" shape. The hover target shape is seeded per take.
-const BLOB_RADIUS: f32 = 74.0
-const BLOB_BASE_SEED: u64 = 0x5EED_1234
 /// How often the UI polls the mic level while recording (ms) — ~30 Hz.
 const RECORD_TICK_MS: i64 = 33
 /// Scales the raw mic RMS into a 0..1 visual range.
 const LEVEL_GAIN: f32 = 18.0
 /// Base radius of the button (pulsing rings expand from this).
 const BUTTON_RADIUS: f32 = 75.0
-/// How strongly the live audio level swells the blob while recording.
-const BLOB_AUDIO_GAIN: f32 = 0.22
-/// How much an onset "pops" the blob (uniform scale bump, 0..1 envelope).
-const POP_AMOUNT: f32 = 0.10
-/// Voice pitch range (Hz) mapped onto the blob's rotation.
-const PITCH_MIN: f32 = 80.0
-const PITCH_MAX: f32 = 300.0
-/// Total rotation (radians) swept across the pitch range — π = a half turn.
-const ROTATION_RANGE: f32 = 3.14159
 
 /// UI messages.
 @derive(Copy, Eq)
@@ -96,111 +83,15 @@ pub struct State {
     /// File name shown in the "saved" toast: the name the user picked in the
     /// save dialog (the default output name until the first save).
     saved_name: str
-    /// Whether the pointer is over the record button (drives the blob hover morph).
+    /// Whether the pointer is over the record button.
     hovered: bool
-    /// Seed of the blob's hover-target shape; re-rolled on each hover-enter.
-    blob_seed: u64
-    /// Smoothed 0..1 microphone level while recording; swells the blob with the voice.
+    /// Smoothed 0..1 microphone level while recording; drives ring intensity.
     audio_level: f32
-    /// Smoothed spectral balance while recording (low/mid/high, summing to ~1).
-    /// Shapes the blob's dance by *which* frequencies dominate, not just loudness.
-    band0: f32
-    band1: f32
-    band2: f32
-    /// Smoothed pitch (Hz) while recording; 0 holds the last voiced value. Drives
-    /// the blob's rotation.
-    pitch: f32
-    /// Onset envelope (0..1) while recording; pops the blob on syllable attacks.
-    onset: f32
 }
 
 /// Next command, or `None` once the channel closes (app shutdown).
 priv fn next_cmd(cmd_ch: std.sync.Channel<Cmd>) -> Option<Cmd> {
     try { .Some(cmd_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
-}
-
-/// Draws the record button's organic blob background.
-///
-/// The outline is a closed Catmull-Rom curve through `anchors` radii placed around a
-/// circle — 8 at idle, 12 while recording, so the extra lobes add complexity only
-/// during a take. `morph` (0..1, spring-driven) interpolates each radius between the
-/// calm base shape (fixed seed) and a random hover target (`seed`); while recording
-/// the live mic `level` swells the shape and the spectral bands (band0/1/2) shape the
-/// ripple pattern by frequency. The canvas has no path-fill primitive, so the
-/// interior is filled by fanning triangles from the center: 9 samples per anchor
-/// segment, inside the 128-triangle budget.
-priv fn draw_blob(mut c: ui.canvas.Ctx, morph: f32, seed: u64, level: f32, anchors: u64, band0: f32, band1: f32, band2: f32, rotation: f32, pop: f32, ink: ui.Color) {
-    let cx = c.bounds.w * 0.5
-    let cy = c.bounds.h * 0.5
-    let tau = 6.2831853
-    // Anchor radii: calm base and the random hover target, both derived from seeds.
-    let base: [f32; 12] = [0.0; 12]
-    let target: [f32; 12] = [0.0; 12]
-    let rb = std.rand.seeded(BLOB_BASE_SEED)
-    let rt = std.rand.seeded(seed)
-    for i in 0..anchors {
-        base[i] = BLOB_RADIUS * rb.range_f32(0.80, 1.18)
-        target[i] = BLOB_RADIUS * rt.range_f32(0.80, 1.18)
-    }
-    // Interpolate toward the target by the spring's morph value, then swell the
-    // shape with the live mic level while recording. Each anchor swells by a
-    // different amount so the blob dances organically instead of scaling flat.
-    let pulse = level * BLOB_AUDIO_GAIN
-    let r: [f32; 12] = [0.0; 12]
-    for i in 0..anchors {
-        let shape = base[i] + (target[i] - base[i]) * morph
-        // The ripple is a sum of three spatial harmonics around the circle, each
-        // weighted by one spectral band, so the dance pattern shifts with the
-        // frequency balance: bass swells broad slow lobes, treble tight fast ones.
-        let theta = i.to_f32() * tau / anchors.to_f32()
-        let ripple = band0 * std.f32.sin(theta)
-                   + band1 * std.f32.sin(theta * 2.0 + 1.0)
-                   + band2 * std.f32.sin(theta * 3.0 + 2.0)
-        let factor = 0.30 + 0.70 * ripple
-        // `pop` is a uniform scale bump from an onset, applied on top of the swell.
-        r[i] = shape * (1.0 + pulse * factor) * (1.0 + pop)
-    }
-    // Anchor points around the circle.
-    let ax: [f32; 12] = [0.0; 12]
-    let ay: [f32; 12] = [0.0; 12]
-    for i in 0..anchors {
-        let ang = tau * i.to_f32() / anchors.to_f32() + rotation
-        ax[i] = cx + r[i] * std.f32.cos(ang)
-        ay[i] = cy + r[i] * std.f32.sin(ang)
-    }
-    // Walk the closed curve and fan-fill each segment from the center.
-    let center = ui.canvas.Pt.new(cx, cy)
-    let first = ui.canvas.Pt.new(ax[0], ay[0])
-    let prev = first
-    let total = anchors * 9
-    for j in 0..total {
-        let seg = j / 9
-        let t = (j - seg * 9).to_f32() / 9.0
-        let p0 = if seg == 0 { anchors - 1 } else { seg - 1 }
-        let p1 = seg
-        let p2 = (seg + 1) % anchors
-        let p3 = (seg + 2) % anchors
-        let t2 = t * t
-        let t3 = t2 * t
-        // Catmull-Rom basis applied to the x and y anchor coordinates.
-        let bx = 2.0 * ax[p1]
-        let bxx = -ax[p0] + ax[p2]
-        let bxx2 = 2.0 * ax[p0] - 5.0 * ax[p1] + 4.0 * ax[p2] - ax[p3]
-        let bxx3 = -ax[p0] + 3.0 * ax[p1] - 3.0 * ax[p2] + ax[p3]
-        let by = 2.0 * ay[p1]
-        let byy = -ay[p0] + ay[p2]
-        let byy2 = 2.0 * ay[p0] - 5.0 * ay[p1] + 4.0 * ay[p2] - ay[p3]
-        let byy3 = -ay[p0] + 3.0 * ay[p1] - 3.0 * ay[p2] + ay[p3]
-        let px = 0.5 * (bx + bxx * t + bxx2 * t2 + bxx3 * t3)
-        let py = 0.5 * (by + byy * t + byy2 * t2 + byy3 * t3)
-        let curr = ui.canvas.Pt.new(px, py)
-        if j > 0 {
-            c.tri_solid(center, prev, curr, ink, 0)
-        }
-        prev = curr
-    }
-    // Close the fan back to the first sample.
-    c.tri_solid(center, prev, first, ink, 0)
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
@@ -215,10 +106,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     // viewport. A Stack places children top-left and ignores align/justify, so each
     // full-size layer centers its own content with a Col inside.
     v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
-        // The blob canvas layered below now provides the button's fill and its hover
-        // morph, so the button column itself stays transparent and only carries the
-        // icon. `bg` (the phase color) is handed to the blob as its fill.
-        let st = v.style(ui.Style { corners: ui.CornerShape.Circle })
+        // The button is a simple circle with the phase color as its background.
+        let st = v.style(ui.Style { corners: ui.CornerShape.Circle, bg: .Some(bg) })
         // Escape exits full screen, but only when the window is actually in it —
         // the engine's fullscreen command is a blind toggle, so the handler
         // checks the real state via the FFI query first.
@@ -233,35 +122,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         // Button layer (declared second = in front, so it keeps press input):
         // fills the viewport and centers the button + wave ring.
         v.col("btn_area", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            // Stack layers the wave-ring canvas (back) under the button (front).
+            // Stack layers the ring canvas (back) under the button (front).
             v.stack("wave", ui.Box { min_w: 200.0, max_w: 200.0, min_h: 200.0, max_h: 200.0 }) { mut v =>
-                // Organic blob background. The spring morphs it toward a random
-                // target shape while the pointer hovers (idle only) and eases back
-                // to the calm base shape on unhover; the engine keeps redrawing
-                // while the spring is in motion.
-                let morph = v.spring("blob_morph", blob_morph_target(s), motion.MORPH)
-                let blob_seed = s.blob_seed
-                let blob_color = bg
-                let blob_level = if s.phase == Phase.Recording { s.audio_level } else { 0.0 }
-                let blob_anchors = if s.phase == Phase.Recording { 12u64 } else { 8u64 }
-                let blob_band0 = s.band0
-                let blob_band1 = s.band1
-                let blob_band2 = s.band2
-                // Pitch -> rotation (clamped to the voice range) and onset -> pop,
-                // both only while recording.
-                let blob_rotation = if s.phase == Phase.Recording {
-                    let pn = (s.pitch - PITCH_MIN) / (PITCH_MAX - PITCH_MIN)
-                    let pn = if pn < 0.0 { 0.0 } else { if pn > 1.0 { 1.0 } else { pn } }
-                    pn * ROTATION_RANGE
-                } else {
-                    0.0
-                }
-                let blob_pop = if s.phase == Phase.Recording { s.onset * POP_AMOUNT } else { 0.0 }
-                v.canvas("blob_canvas", ui.Size { w: 200.0, h: 200.0 }, |mut c, _| {
-                    draw_blob(mut c, morph, blob_seed, blob_level, blob_anchors, blob_band0, blob_band1, blob_band2, blob_rotation, blob_pop, blob_color)
-                })
-                // Pulsing rings during recording, layered over the blob and under
-                // the button.
+                // Pulsing rings during recording, under the button.
                 if s.phase == Phase.Recording {
                     let level = s.audio_level
                     // Only draw rings when there's actual audio input (above threshold).
@@ -311,9 +174,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                             ui.InputKind.Down { .. } => .Send(Msg.Press),
                             ui.InputKind.Up { .. } => .Send(Msg.Release),
                             ui.InputKind.Cancel => .Send(Msg.Release),
-                            // Hover enter/leave drive the blob morph. `Move` fires
-                            // repeatedly while over the button; the update handler
-                            // collapses the repeats, so only the edges matter.
+                            // Hover enter/leave track the pointer over the button.
+                            // `Move` fires repeatedly while over the button; the
+                            // handler just re-sets the flag, so repeats are harmless.
                             ui.InputKind.Move => .Send(Msg.HoverSet { hovered: true }),
                             ui.InputKind.Leave => .Send(Msg.HoverSet { hovered: false }),
                             _ => .Pass
@@ -368,53 +231,22 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 /// The app's starting state: idle, prompting the user to hold to talk. Shared by
 /// `main` and the tests so both begin from the same state.
 pub fn initial() -> State {
-    State { phase: Phase.Idle, status: "Hold to talk", toast_visible: false, saved_gen: 0, saved_at_ns: 0, saved_name: OUT_NAME.clone(), hovered: false, blob_seed: 1, audio_level: 0.0, band0: 0.34, band1: 0.33, band2: 0.33, pitch: 0.0, onset: 0.0 }
+    State { phase: Phase.Idle, status: "Hold to talk", toast_visible: false, saved_gen: 0, saved_at_ns: 0, saved_name: OUT_NAME.clone(), hovered: false, audio_level: 0.0 }
 }
 
-/// The blob hover-morph spring's target: 1.0 (morph toward the random hover shape)
-/// only while the pointer is over the button and the app is idle; 0.0 (the calm base
-/// shape) otherwise. Extracted from `draw` so the hover wiring is testable headlessly.
-pub fn blob_morph_target(s: State) -> f32 {
-    if s.hovered && s.phase == Phase.Idle { 1.0 } else { 0.0 }
-}
-
-/// Advances the recording audio analysis by one RecordTick. `level` is the raw mic RMS,
-/// `bl`/`bm`/`bh` the spectral band energies, `p` the pitch estimate in Hz (0 when
-/// unvoiced), and `onset` the decaying onset envelope. Each value is smoothed toward
-/// its target with a fast attack and slow release, so the blob swells with the voice
-/// and settles back gradually instead of jittering. Pure — the mic reads happen in
-/// `update`, which passes the samples in — so the dance math is testable on its own.
-pub fn record_tick(mut s: State, level: f32, bl: f32, bm: f32, bh: f32, p: f32, onset: f32) {
+/// Advances the recording audio analysis by one RecordTick. `level` is the raw mic RMS.
+/// Smoothed toward its target with a fast attack and slow release, so the rings pulse
+/// with the voice and settle back gradually instead of jittering.
+pub fn record_tick(mut s: State, level: f32) {
     // Follow the raw level with a fast attack and slow release.
     let raw = level * LEVEL_GAIN
     if raw > 1.0 { raw = 1.0 }
     let coeff = if raw > s.audio_level { 0.4 } else { 0.12 }
     s.audio_level += (raw - s.audio_level) * coeff
-    // Spectral balance: normalize the three bands to a 0..1 balance so the dance
-    // reacts to *which* frequencies dominate rather than just loudness. Smoothed to
-    // avoid jitter.
-    let total = bl + bm + bh
-    let nl = if total > 0.0001 { bl / total } else { 0.34 }
-    let nm = if total > 0.0001 { bm / total } else { 0.33 }
-    let nh = if total > 0.0001 { bh / total } else { 0.33 }
-    let bcoeff = 0.2
-    s.band0 += (nl - s.band0) * bcoeff
-    s.band1 += (nm - s.band1) * bcoeff
-    s.band2 += (nh - s.band2) * bcoeff
-    // Pitch: smooth toward the latest voiced estimate, but hold the last value through
-    // unvoiced gaps (pitch == 0) so the rotation doesn't snap around on consonants and
-    // breaths.
-    if p > 0.0 {
-        let pcoeff = if s.pitch > 0.0 { 0.24 } else { 1.0 }
-        s.pitch += (p - s.pitch) * pcoeff
-    }
-    // Onset envelope: used directly — it already spikes and decays in C, which gives
-    // the pop its quick settle.
-    s.onset = onset
 }
 
 /// The app's message handler — the only place state changes. Pulled out of `main`'s
-/// `ui.app.run` closure so the state machine (hover morph, record smoothing, the
+/// `ui.app.run` closure so the state machine (hover state, record smoothing, the
 /// saved toast and its timers) can be driven headlessly in tests. `res_rx` carries the
 /// worker's outcome and `cmd_sink` carries commands back to it; both are borrowed, not
 /// consumed, so the handler can run once per message.
@@ -428,8 +260,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
                 s.status = ""
                 s.toast_visible = false
                 s.audio_level = 0.0
-                s.pitch = 0.0
-                s.onset = 0.0
                 cmds.after(std.time.millis(RECORD_TICK_MS), Msg.RecordTick)
             }
         }
@@ -488,7 +318,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
         }
         Msg.RecordTick => {
             if s.phase == Phase.Recording {
-                record_tick(mut s, robot_voice.Mic.level(), robot_voice.Mic.band(0), robot_voice.Mic.band(1), robot_voice.Mic.band(2), robot_voice.Mic.pitch(), robot_voice.Mic.onset())
+                record_tick(mut s, robot_voice.Mic.level())
                 cmds.after(std.time.millis(RECORD_TICK_MS), Msg.RecordTick)
             }
         }
@@ -513,15 +343,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
             s.status = "Hold to talk"
         }
         Msg.HoverSet { hovered } => {
-            // Only the enter edge matters: re-roll the blob's target shape
-            // and let the spring morph toward it. Repeated `Move` messages
-            // while already hovered are ignored.
-            if hovered && !s.hovered {
-                s.hovered = true
-                s.blob_seed += 1
-            } else if !hovered {
-                s.hovered = false
-            }
+            s.hovered = hovered
         }
         Msg.EscapePressed => {
             // `cmds.fullscreen()` toggles blindly and the user can enter or
