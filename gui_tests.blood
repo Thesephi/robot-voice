@@ -1,15 +1,160 @@
 namespace robot_voice.gui
 
-test "exe_dir returns a valid absolute directory" {
-    provide { robot_voice.Paths } {
-        let buf: Vec<u8> = Vec.filled(1024, 0)
-        let n: i64 = {
-            let s = buf.slice_mut(0, 1024)
-            robot_voice.Paths.exe_dir(mut s)
+// Headless tests for the save-location flow (see gui.blood).
+//
+// The native picker can only run on the UI thread, so the recording worker
+// signals `loc_req` and blocks on `loc_ch` while the `ui.app.run` closure
+// serves the request through `ask_location`. These tests drive both halves
+// deterministically: `ui.desktop.Host.Memory` stands in for the native panel
+// (with a queued reply), and `std.sys.MemFs` keeps the file system hermetic.
+
+test "ask_location serves a pending request and forwards the answer" {
+    let env = std.sys.EnvMap.from([("HOME", "/Users/tester")])?
+    provide { ui.desktop.Host.Memory, robot_voice.SaveLocation.Desktop, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Clock.Test } {
+        // The user picks a location in the (memory) panel.
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/tester/Takes/robot_voice.wav"))
+        let loc_req_ch = std.sync.Channel.unbounded<()>()
+        let loc_ch = std.sync.Channel.unbounded<robot_voice.ChooseResult>()
+        let loc_req_rx = std.sync.Channel.with_receiver(loc_req_ch, |r| r.share())
+        let loc_sink = std.sync.Channel.sink(loc_ch)
+        // The worker signals that it needs a save location.
+        let _ = loc_req_ch.send(())
+        // The UI thread serves the request.
+        ask_location(mut loc_req_rx, mut loc_sink)
+        // The answer reaches the worker over `loc_ch`.
+        let answer: Option<robot_voice.ChooseResult> = try { .Some(loc_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        match answer {
+            .Some(robot_voice.ChooseResult.Chosen { path }) => assert path == "/Users/tester/Takes/robot_voice.wav"
+            _ => assert false
         }
-        assert n > 0
-        let dir = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
-        assert dir.starts_with("/")
-        assert dir.len() > 1
+        // The panel was asked once, with the suggested name and extension filter.
+        let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert calls.len() == 1
+        match calls[0].default_name {
+            .Some(name) => {
+                assert name.contains("robot_voice")
+                assert name.contains(".wav")
+                // The macOS-screenshot-style timestamp is part of the name.
+                assert name.contains(" at ")
+            }
+            .None => assert false
+        }
+        assert calls[0].allowed_extensions == ["wav"]
+        std.sync.Channel.close(loc_req_ch)
+        std.sync.Channel.close(loc_ch)
+        std.sync.Channel.release(move loc_req_ch)
+        std.sync.Channel.release(move loc_ch)
+        std.sync.Sink.release(move loc_sink)
+        std.sync.Receiver.release(move loc_req_rx)
+    }
+}
+
+test "a cancelled picker forwards Cancelled" {
+    let env = std.sys.EnvMap.from([("HOME", "/Users/tester")])?
+    provide { ui.desktop.Host.Memory, robot_voice.SaveLocation.Desktop, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Clock.Test } {
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        let loc_req_ch = std.sync.Channel.unbounded<()>()
+        let loc_ch = std.sync.Channel.unbounded<robot_voice.ChooseResult>()
+        let loc_req_rx = std.sync.Channel.with_receiver(loc_req_ch, |r| r.share())
+        let loc_sink = std.sync.Channel.sink(loc_ch)
+        let _ = loc_req_ch.send(())
+        ask_location(mut loc_req_rx, mut loc_sink)
+        let answer: Option<robot_voice.ChooseResult> = try { .Some(loc_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        assert answer is .Some(robot_voice.ChooseResult.Cancelled)
+        std.sync.Channel.close(loc_req_ch)
+        std.sync.Channel.close(loc_ch)
+        std.sync.Channel.release(move loc_req_ch)
+        std.sync.Channel.release(move loc_ch)
+        std.sync.Sink.release(move loc_sink)
+        std.sync.Receiver.release(move loc_req_rx)
+    }
+}
+
+test "save_take signals the UI thread and consumes its answer" {
+    provide { std.sys.MemFs } {
+        let loc_req_ch = std.sync.Channel.unbounded<()>()
+        let loc_ch = std.sync.Channel.unbounded<robot_voice.ChooseResult>()
+        let loc_sink = std.sync.Channel.sink(loc_ch)
+        let req_rx = std.sync.Channel.with_receiver(loc_req_ch, |r| r.share())
+        // The UI thread has already answered (cancelled) by the time the worker asks.
+        let _ = loc_sink.try_send(robot_voice.ChooseResult.Cancelled)
+        let robot: Vec<f32> = Vec.filled(4, 0.5)
+        let outcome = save_take(move robot, loc_req_ch, loc_ch)
+        assert outcome is Outcome.Cancelled
+        // The worker did signal the UI thread before blocking.
+        match req_rx.try_recv() {
+            Ok(()) => {}
+            _ => assert false
+        }
+        std.sync.Channel.close(loc_req_ch)
+        std.sync.Channel.close(loc_ch)
+        std.sync.Channel.release(move loc_req_ch)
+        std.sync.Channel.release(move loc_ch)
+        std.sync.Sink.release(move loc_sink)
+        std.sync.Receiver.release(move req_rx)
+    }
+}
+
+test "save_take writes the take where the UI thread chose" {
+    provide { std.sys.MemFs } {
+        let loc_req_ch = std.sync.Channel.unbounded<()>()
+        let loc_ch = std.sync.Channel.unbounded<robot_voice.ChooseResult>()
+        let loc_sink = std.sync.Channel.sink(loc_ch)
+        let req_rx = std.sync.Channel.with_receiver(loc_req_ch, |r| r.share())
+        let _ = loc_sink.try_send(robot_voice.ChooseResult.Chosen { path: "/chosen.wav" })
+        let robot: Vec<f32> = Vec.filled(4, 0.5)
+        let outcome = save_take(move robot, loc_req_ch, loc_ch)
+        match outcome {
+            Outcome.Saved { path } => assert path == "/chosen.wav"
+            _ => assert false
+        }
+        match req_rx.try_recv() {
+            Ok(()) => {}
+            _ => assert false
+        }
+        let written: bool = try { std.sys.Fs.exists("/chosen.wav")? } catch { std.sys.IoError { .. } => false }
+        assert written
+        std.sync.Channel.close(loc_req_ch)
+        std.sync.Channel.close(loc_ch)
+        std.sync.Channel.release(move loc_req_ch)
+        std.sync.Channel.release(move loc_ch)
+        std.sync.Sink.release(move loc_sink)
+        std.sync.Receiver.release(move req_rx)
+    }
+}
+
+test "display_name shows the name the user picked" {
+    assert display_name("/Users/tester/Takes/my_take.wav") == "my_take.wav"
+    assert display_name("robot_voice.wav") == "robot_voice.wav"
+}
+
+test "save_take truncates an existing longer file at the chosen path" {
+    provide { std.sys.MemFs } {
+        // A stale, longer file sits at the destination.
+        std.sys.Fs.write("/take.wav", Vec.filled(256, 0xAA))?
+        let loc_req_ch = std.sync.Channel.unbounded<()>()
+        let loc_ch = std.sync.Channel.unbounded<robot_voice.ChooseResult>()
+        let loc_sink = std.sync.Channel.sink(loc_ch)
+        let req_rx = std.sync.Channel.with_receiver(loc_req_ch, |r| r.share())
+        // The user picks the (existing) path in the picker.
+        let _ = loc_sink.try_send(robot_voice.ChooseResult.Chosen { path: "/take.wav" })
+        let robot: Vec<f32> = Vec.filled(4, 0.5)
+        let outcome = save_take(move robot, loc_req_ch, loc_ch)
+        match outcome {
+            Outcome.Saved { path } => assert path == "/take.wav"
+            _ => assert false
+        }
+        // The take replaced the stale file outright: no leftover tail from the
+        // longer original. The in-place write must open with create-or-truncate,
+        // not overwrite in place and leave stale bytes behind.
+        let written: Vec<u8> = try { std.sys.Fs.read("/take.wav")? } catch { std.sys.IoError { .. } => Vec.filled(0, 0) }
+        assert written.len() > 0
+        assert written.len() < 256
+        std.sync.Channel.close(loc_req_ch)
+        std.sync.Channel.close(loc_ch)
+        std.sync.Channel.release(move loc_req_ch)
+        std.sync.Channel.release(move loc_ch)
+        std.sync.Sink.release(move loc_sink)
+        std.sync.Receiver.release(move req_rx)
     }
 }

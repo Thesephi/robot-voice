@@ -1,0 +1,33 @@
+namespace robot_voice
+
+/// Desktop implementation of `SaveLocation`, backed by the native file dialogs
+/// in `ui.desktop` (NSSavePanel on macOS, Win32 common dialogs on Windows).
+///
+/// This is the only place the app touches `ui.desktop`. It is provided on
+/// desktop targets in `gui.main`; a future iOS/Android build provides its own
+/// `SaveLocation` layer and does not link `ui.desktop`'s panels.
+///
+/// `choose` blocks the calling thread while the modal panel is up (the panel
+/// itself runs on the main thread via `ui.desktop`), so callers must invoke it
+/// from a background thread — the GUI does this from its recording worker.
+pub layer SaveLocation.Desktop: SaveLocation needs { ui.desktop.Host } {
+    fn choose(move req: SaveRequest) -> ChooseResult {
+        let opts = ui.desktop.SaveFileOptions {
+            default_name: .Some(req.default_name),
+            allowed_extensions: req.extensions,
+            directory: req.last_directory,
+            ..ui.desktop.SaveFileOptions {}
+        }
+        try {
+            match ui.desktop.save_file(opts)? {
+                .Some(path) => ChooseResult.Chosen { path },
+                .None => ChooseResult.Cancelled,
+            }
+        } catch {
+            ui.desktop.Error.Unsupported => ChooseResult.Failed { message: "this platform does not support save dialogs" },
+            ui.desktop.Error.InvalidInput { message } => ChooseResult.Failed { message },
+            ui.desktop.Error.Failed { message } => ChooseResult.Failed { message },
+            ui.desktop.Error.InvalidUrl { message } => ChooseResult.Failed { message },
+        }
+    }
+}

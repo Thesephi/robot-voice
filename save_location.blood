@@ -1,0 +1,44 @@
+namespace robot_voice
+
+/// A request to let the user choose where to save a file.
+///
+/// Platform-neutral: the desktop layer maps this onto a native save panel, and
+/// future iOS/Android layers will map it onto their respective pickers
+/// (`UIDocumentPickerViewController` / the Storage Access Framework).
+pub struct SaveRequest {
+    /// Suggested file name shown in the picker (e.g. "robot_voice.wav").
+    default_name: str
+    /// Allowed bare extensions without a leading dot (e.g. ["wav"]). Empty
+    /// allows any type.
+    extensions: Vec<str>
+    /// Directory the picker should open in, when known.
+    last_directory: Option<str>
+}
+
+/// The outcome of asking the user for a save location.
+///
+/// A plain result rather than a `fails` row, so every platform layer — and the
+/// code that consumes it — can tell a user cancellation apart from a picker
+/// failure without error plumbing across the service boundary.
+pub enum ChooseResult {
+    /// The user picked a location; `path` is the absolute path chosen.
+    Chosen { path: str }
+    /// The user dismissed the picker without choosing.
+    Cancelled
+    /// The picker could not be shown, or failed.
+    Failed { message: str }
+}
+
+/// Lets the user choose where a file should be saved.
+///
+/// This is the seam that keeps the rest of the app platform-agnostic: the GUI
+/// asks `SaveLocation` and never touches a native panel directly. Desktop
+/// targets provide `SaveLocation.Desktop` (backed by `ui.desktop`); an iOS or
+/// Android build provides a layer backed by its own picker instead.
+///
+/// Implementations run the picker off the UI main thread: the desktop panels
+/// are modal and dispatch onto the main run loop, so calling them from the
+/// main thread would deadlock. The GUI calls this from its recording worker.
+pub service SaveLocation {
+    fn choose(move req: SaveRequest) -> ChooseResult
+}

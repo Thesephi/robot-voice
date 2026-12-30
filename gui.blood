@@ -18,12 +18,25 @@ const TICK_MS: i64 = 100
 const FLASH_MS: i64 = 1000
 /// How long the saved toast stays up before auto-dismissing.
 const TOAST_MS: i64 = 4000
+/// Organic blob background for the record button: base radius and the fixed seed
+/// of the calm "resting" shape. The hover target shape is seeded per take.
+const BLOB_RADIUS: f32 = 74.0
+const BLOB_BASE_SEED: u64 = 0x5EED_1234
 /// How often the UI polls the mic level while recording (ms) — ~30 Hz.
 const RECORD_TICK_MS: i64 = 33
 /// Scales the raw mic RMS into a 0..1 visual range.
 const LEVEL_GAIN: f32 = 18.0
-/// Base radius of the button (rings expand from this).
+/// Base radius of the button (pulsing rings expand from this).
 const BUTTON_RADIUS: f32 = 75.0
+/// How strongly the live audio level swells the blob while recording.
+const BLOB_AUDIO_GAIN: f32 = 0.22
+/// How much an onset "pops" the blob (uniform scale bump, 0..1 envelope).
+const POP_AMOUNT: f32 = 0.10
+/// Voice pitch range (Hz) mapped onto the blob's rotation.
+const PITCH_MIN: f32 = 80.0
+const PITCH_MAX: f32 = 300.0
+/// Total rotation (radians) swept across the pitch range — π = a half turn.
+const ROTATION_RANGE: f32 = 3.14159
 
 /// UI messages.
 @derive(Copy, Eq)
@@ -45,15 +58,19 @@ pub enum Msg {
 pub enum Cmd {
     Start
     Reveal
+    PlayTick
 }
 
 /// Outcome reported by the worker after a take.
-@derive(Copy)
 pub enum Outcome {
-    Saved
+    /// The take was written to `path` — the location the user picked in the
+    /// save dialog (or the one remembered from an earlier take).
+    Saved { path: str }
     MicFailed
     Empty
-    WriteFailed
+    WriteFailed { reason: str }
+    /// The user dismissed the save-location picker, so nothing was written.
+    Cancelled
 }
 
 @derive(Copy, Eq)
@@ -71,15 +88,119 @@ pub struct State {
     toast_visible: bool
     /// Bumped on every save so stale flash/toast timers from an earlier take are ignored.
     saved_gen: u64
-    /// Whether the pointer is over the record button.
+    /// Wall-clock ns when the current take was saved (0 = no toast/flash active).
+    /// Toast/flash deadlines are checked against this with a fresh clock reading,
+    /// because a tick chain that ran the modal picker carries a pre-picker
+    /// timestamp and would fire `cmds.after` timers instantly.
+    saved_at_ns: i64
+    /// File name shown in the "saved" toast: the name the user picked in the
+    /// save dialog (the default output name until the first save).
+    saved_name: str
+    /// Whether the pointer is over the record button (drives the blob hover morph).
     hovered: bool
-    /// Smoothed 0..1 microphone level while recording; drives ring intensity.
+    /// Seed of the blob's hover-target shape; re-rolled on each hover-enter.
+    blob_seed: u64
+    /// Smoothed 0..1 microphone level while recording; swells the blob with the voice.
     audio_level: f32
+    /// Smoothed spectral balance while recording (low/mid/high, summing to ~1).
+    /// Shapes the blob's dance by *which* frequencies dominate, not just loudness.
+    band0: f32
+    band1: f32
+    band2: f32
+    /// Smoothed pitch (Hz) while recording; 0 holds the last voiced value. Drives
+    /// the blob's rotation.
+    pitch: f32
+    /// Onset envelope (0..1) while recording; pops the blob on syllable attacks.
+    onset: f32
 }
 
 /// Next command, or `None` once the channel closes (app shutdown).
 priv fn next_cmd(cmd_ch: std.sync.Channel<Cmd>) -> Option<Cmd> {
     try { .Some(cmd_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+}
+
+/// Draws the record button's organic blob background.
+///
+/// The outline is a closed Catmull-Rom curve through `anchors` radii placed around a
+/// circle — 8 at idle, 12 while recording, so the extra lobes add complexity only
+/// during a take. `morph` (0..1, spring-driven) interpolates each radius between the
+/// calm base shape (fixed seed) and a random hover target (`seed`); while recording
+/// the live mic `level` swells the shape and the spectral bands (band0/1/2) shape the
+/// ripple pattern by frequency. The canvas has no path-fill primitive, so the
+/// interior is filled by fanning triangles from the center: 9 samples per anchor
+/// segment, inside the 128-triangle budget.
+priv fn draw_blob(mut c: ui.canvas.Ctx, morph: f32, seed: u64, level: f32, anchors: u64, band0: f32, band1: f32, band2: f32, rotation: f32, pop: f32, ink: ui.Color) {
+    let cx = c.bounds.w * 0.5
+    let cy = c.bounds.h * 0.5
+    let tau = 6.2831853
+    // Anchor radii: calm base and the random hover target, both derived from seeds.
+    let base: [f32; 12] = [0.0; 12]
+    let target: [f32; 12] = [0.0; 12]
+    let rb = std.rand.seeded(BLOB_BASE_SEED)
+    let rt = std.rand.seeded(seed)
+    for i in 0..anchors {
+        base[i] = BLOB_RADIUS * rb.range_f32(0.80, 1.18)
+        target[i] = BLOB_RADIUS * rt.range_f32(0.80, 1.18)
+    }
+    // Interpolate toward the target by the spring's morph value, then swell the
+    // shape with the live mic level while recording. Each anchor swells by a
+    // different amount so the blob dances organically instead of scaling flat.
+    let pulse = level * BLOB_AUDIO_GAIN
+    let r: [f32; 12] = [0.0; 12]
+    for i in 0..anchors {
+        let shape = base[i] + (target[i] - base[i]) * morph
+        // The ripple is a sum of three spatial harmonics around the circle, each
+        // weighted by one spectral band, so the dance pattern shifts with the
+        // frequency balance: bass swells broad slow lobes, treble tight fast ones.
+        let theta = i.to_f32() * tau / anchors.to_f32()
+        let ripple = band0 * std.f32.sin(theta)
+                   + band1 * std.f32.sin(theta * 2.0 + 1.0)
+                   + band2 * std.f32.sin(theta * 3.0 + 2.0)
+        let factor = 0.30 + 0.70 * ripple
+        // `pop` is a uniform scale bump from an onset, applied on top of the swell.
+        r[i] = shape * (1.0 + pulse * factor) * (1.0 + pop)
+    }
+    // Anchor points around the circle.
+    let ax: [f32; 12] = [0.0; 12]
+    let ay: [f32; 12] = [0.0; 12]
+    for i in 0..anchors {
+        let ang = tau * i.to_f32() / anchors.to_f32() + rotation
+        ax[i] = cx + r[i] * std.f32.cos(ang)
+        ay[i] = cy + r[i] * std.f32.sin(ang)
+    }
+    // Walk the closed curve and fan-fill each segment from the center.
+    let center = ui.canvas.Pt.new(cx, cy)
+    let first = ui.canvas.Pt.new(ax[0], ay[0])
+    let prev = first
+    let total = anchors * 9
+    for j in 0..total {
+        let seg = j / 9
+        let t = (j - seg * 9).to_f32() / 9.0
+        let p0 = if seg == 0 { anchors - 1 } else { seg - 1 }
+        let p1 = seg
+        let p2 = (seg + 1) % anchors
+        let p3 = (seg + 2) % anchors
+        let t2 = t * t
+        let t3 = t2 * t
+        // Catmull-Rom basis applied to the x and y anchor coordinates.
+        let bx = 2.0 * ax[p1]
+        let bxx = -ax[p0] + ax[p2]
+        let bxx2 = 2.0 * ax[p0] - 5.0 * ax[p1] + 4.0 * ax[p2] - ax[p3]
+        let bxx3 = -ax[p0] + 3.0 * ax[p1] - 3.0 * ax[p2] + ax[p3]
+        let by = 2.0 * ay[p1]
+        let byy = -ay[p0] + ay[p2]
+        let byy2 = 2.0 * ay[p0] - 5.0 * ay[p1] + 4.0 * ay[p2] - ay[p3]
+        let byy3 = -ay[p0] + 3.0 * ay[p1] - 3.0 * ay[p2] + ay[p3]
+        let px = 0.5 * (bx + bxx * t + bxx2 * t2 + bxx3 * t3)
+        let py = 0.5 * (by + byy * t + byy2 * t2 + byy3 * t3)
+        let curr = ui.canvas.Pt.new(px, py)
+        if j > 0 {
+            c.tri_solid(center, prev, curr, ink, 0)
+        }
+        prev = curr
+    }
+    // Close the fan back to the first sample.
+    c.tri_solid(center, prev, first, ink, 0)
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
@@ -94,8 +215,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     // viewport. A Stack places children top-left and ignores align/justify, so each
     // full-size layer centers its own content with a Col inside.
     v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
-        // The button is a simple circle with the phase color as its background.
-        let st = v.style(ui.Style { corners: ui.CornerShape.Circle, bg: .Some(bg) })
+        // The blob canvas layered below now provides the button's fill and its hover
+        // morph, so the button column itself stays transparent and only carries the
+        // icon. `bg` (the phase color) is handed to the blob as its fill.
+        let st = v.style(ui.Style { corners: ui.CornerShape.Circle })
         // Escape exits full screen, but only when the window is actually in it —
         // the engine's fullscreen command is a blind toggle, so the handler
         // checks the real state via the FFI query first.
@@ -110,9 +233,35 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         // Button layer (declared second = in front, so it keeps press input):
         // fills the viewport and centers the button + wave ring.
         v.col("btn_area", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            // Stack layers the ring canvas (back) under the button (front).
+            // Stack layers the wave-ring canvas (back) under the button (front).
             v.stack("wave", ui.Box { min_w: 200.0, max_w: 200.0, min_h: 200.0, max_h: 200.0 }) { mut v =>
-                // Pulsing rings during recording.
+                // Organic blob background. The spring morphs it toward a random
+                // target shape while the pointer hovers (idle only) and eases back
+                // to the calm base shape on unhover; the engine keeps redrawing
+                // while the spring is in motion.
+                let morph = v.spring("blob_morph", blob_morph_target(s), motion.MORPH)
+                let blob_seed = s.blob_seed
+                let blob_color = bg
+                let blob_level = if s.phase == Phase.Recording { s.audio_level } else { 0.0 }
+                let blob_anchors = if s.phase == Phase.Recording { 12u64 } else { 8u64 }
+                let blob_band0 = s.band0
+                let blob_band1 = s.band1
+                let blob_band2 = s.band2
+                // Pitch -> rotation (clamped to the voice range) and onset -> pop,
+                // both only while recording.
+                let blob_rotation = if s.phase == Phase.Recording {
+                    let pn = (s.pitch - PITCH_MIN) / (PITCH_MAX - PITCH_MIN)
+                    let pn = if pn < 0.0 { 0.0 } else { if pn > 1.0 { 1.0 } else { pn } }
+                    pn * ROTATION_RANGE
+                } else {
+                    0.0
+                }
+                let blob_pop = if s.phase == Phase.Recording { s.onset * POP_AMOUNT } else { 0.0 }
+                v.canvas("blob_canvas", ui.Size { w: 200.0, h: 200.0 }, |mut c, _| {
+                    draw_blob(mut c, morph, blob_seed, blob_level, blob_anchors, blob_band0, blob_band1, blob_band2, blob_rotation, blob_pop, blob_color)
+                })
+                // Pulsing rings during recording, layered over the blob and under
+                // the button.
                 if s.phase == Phase.Recording {
                     let level = s.audio_level
                     // Only draw rings when there's actual audio input (above threshold).
@@ -192,7 +341,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 v.row("toast_pill", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: pill_st }) { mut v =>
                     v.system_symbol("toast_check", "checkmark.fill", 15.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(253, 71, 96, 1.0) })
                     let toast_text: str = "Saved "
-                    toast_text.push(OUT_NAME)
+                    toast_text.push(s.saved_name)
                     let msg_st = v.style(ui.Style { color: .Some(ui.Color.srgb(235, 235, 240, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
                     v.text("toast_msg", toast_text, msg_st)
                     let reveal_st = v.style(ui.Style {
@@ -219,18 +368,49 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 /// The app's starting state: idle, prompting the user to hold to talk. Shared by
 /// `main` and the tests so both begin from the same state.
 pub fn initial() -> State {
-    State { phase: Phase.Idle, status: "Hold to talk", toast_visible: false, saved_gen: 0, hovered: false, audio_level: 0.0 }
+    State { phase: Phase.Idle, status: "Hold to talk", toast_visible: false, saved_gen: 0, saved_at_ns: 0, saved_name: OUT_NAME.clone(), hovered: false, blob_seed: 1, audio_level: 0.0, band0: 0.34, band1: 0.33, band2: 0.33, pitch: 0.0, onset: 0.0 }
 }
 
-/// Advances the recording audio analysis by one RecordTick. `level` is the raw mic RMS.
-/// Smoothed toward its target with a fast attack and slow release, so the rings pulse
-/// with the voice and settle back gradually instead of jittering.
-pub fn record_tick(mut s: State, level: f32) {
+/// The blob hover-morph spring's target: 1.0 (morph toward the random hover shape)
+/// only while the pointer is over the button and the app is idle; 0.0 (the calm base
+/// shape) otherwise. Extracted from `draw` so the hover wiring is testable headlessly.
+pub fn blob_morph_target(s: State) -> f32 {
+    if s.hovered && s.phase == Phase.Idle { 1.0 } else { 0.0 }
+}
+
+/// Advances the recording audio analysis by one RecordTick. `level` is the raw mic RMS,
+/// `bl`/`bm`/`bh` the spectral band energies, `p` the pitch estimate in Hz (0 when
+/// unvoiced), and `onset` the decaying onset envelope. Each value is smoothed toward
+/// its target with a fast attack and slow release, so the blob swells with the voice
+/// and settles back gradually instead of jittering. Pure — the mic reads happen in
+/// `update`, which passes the samples in — so the dance math is testable on its own.
+pub fn record_tick(mut s: State, level: f32, bl: f32, bm: f32, bh: f32, p: f32, onset: f32) {
     // Follow the raw level with a fast attack and slow release.
     let raw = level * LEVEL_GAIN
     if raw > 1.0 { raw = 1.0 }
     let coeff = if raw > s.audio_level { 0.4 } else { 0.12 }
     s.audio_level += (raw - s.audio_level) * coeff
+    // Spectral balance: normalize the three bands to a 0..1 balance so the dance
+    // reacts to *which* frequencies dominate rather than just loudness. Smoothed to
+    // avoid jitter.
+    let total = bl + bm + bh
+    let nl = if total > 0.0001 { bl / total } else { 0.34 }
+    let nm = if total > 0.0001 { bm / total } else { 0.33 }
+    let nh = if total > 0.0001 { bh / total } else { 0.33 }
+    let bcoeff = 0.2
+    s.band0 += (nl - s.band0) * bcoeff
+    s.band1 += (nm - s.band1) * bcoeff
+    s.band2 += (nh - s.band2) * bcoeff
+    // Pitch: smooth toward the latest voiced estimate, but hold the last value through
+    // unvoiced gaps (pitch == 0) so the rotation doesn't snap around on consonants and
+    // breaths.
+    if p > 0.0 {
+        let pcoeff = if s.pitch > 0.0 { 0.24 } else { 1.0 }
+        s.pitch += (p - s.pitch) * pcoeff
+    }
+    // Onset envelope: used directly — it already spikes and decays in C, which gives
+    // the pop its quick settle.
+    s.onset = onset
 }
 
 /// The app's message handler — the only place state changes. Pulled out of `main`'s
@@ -238,7 +418,7 @@ pub fn record_tick(mut s: State, level: f32) {
 /// saved toast and its timers) can be driven headlessly in tests. `res_rx` carries the
 /// worker's outcome and `cmd_sink` carries commands back to it; both are borrowed, not
 /// consumed, so the handler can run once per message.
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: std.sync.Receiver<Outcome>, mut cmd_sink: std.sync.Sink<Cmd>) needs { robot_voice.Mic, robot_voice.Fullscreen } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: std.sync.Receiver<Outcome>, mut cmd_sink: std.sync.Sink<Cmd>) needs { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock } {
     match move msg {
         Msg.Press => {
             if s.phase == Phase.Idle || s.phase == Phase.JustSaved {
@@ -248,6 +428,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
                 s.status = ""
                 s.toast_visible = false
                 s.audio_level = 0.0
+                s.pitch = 0.0
+                s.onset = 0.0
                 cmds.after(std.time.millis(RECORD_TICK_MS), Msg.RecordTick)
             }
         }
@@ -260,20 +442,45 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
             }
         }
         Msg.Tick => {
+            if s.saved_at_ns != 0 {
+                // Toast/flash deadlines, checked against the wall clock so a
+                // stale-anchored tick chain can neither fire them early nor
+                // lose them: the deadline lives in the state, not the timer.
+                let elapsed = std.time.wall_ns() - s.saved_at_ns
+                if s.phase == Phase.JustSaved && elapsed >= FLASH_MS * 1_000_000 {
+                    s.phase = Phase.Idle
+                    s.status = "Hold to talk"
+                }
+                if elapsed >= TOAST_MS * 1_000_000 {
+                    s.toast_visible = false
+                    s.saved_at_ns = 0
+                } else {
+                    cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+                }
+            }
             if s.phase == Phase.Processing {
                 match res_rx.try_recv() {
-                    Ok(Outcome.Saved) => {
+                    Ok(Outcome.Saved { path }) => {
                         s.saved_gen += 1
-                        let g = s.saved_gen
                         s.phase = Phase.JustSaved
                         s.status = ""
                         s.toast_visible = true
-                        cmds.after(std.time.millis(FLASH_MS), Msg.FlashDone { gen: g })
-                        cmds.after(std.time.millis(TOAST_MS), Msg.ToastTimeout { gen: g })
+                        s.saved_name = display_name(path)
+                        // Ask the worker to play the success tick; keeping the
+                        // side effect off the UI thread (and out of `update`)
+                        // also keeps the state-machine tests silent.
+                        let _ = cmd_sink.try_send(Cmd.PlayTick)
+                        // Anchor the toast/flash deadlines to the wall clock, not
+                        // to a timer chain: the first take's chain ran the modal
+                        // picker, so its timestamps predate the save by seconds
+                        // and `cmds.after` timers would fire instantly.
+                        s.saved_at_ns = std.time.wall_ns()
+                        cmds.after(std.time.millis(TICK_MS), Msg.Tick)
                     }
                     Ok(Outcome.MicFailed) => { s.status = "Microphone capture failed"; s.phase = Phase.Idle }
                     Ok(Outcome.Empty) => { s.status = "Nothing recorded — hold while talking"; s.phase = Phase.Idle }
-                    Ok(Outcome.WriteFailed) => { s.status = "Save failed"; s.phase = Phase.Idle }
+                    Ok(Outcome.WriteFailed { reason }) => { s.status = "Save failed: $reason"; s.phase = Phase.Idle }
+                    Ok(Outcome.Cancelled) => { s.status = "Save cancelled"; s.phase = Phase.Idle }
                     Err(std.sync.TryRecvError.Empty) => cmds.after(std.time.millis(TICK_MS), Msg.Tick)
                     Err(std.sync.TryRecvError.Closed) => { s.phase = Phase.Idle; s.status = "Hold to talk" }
                 }
@@ -281,7 +488,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
         }
         Msg.RecordTick => {
             if s.phase == Phase.Recording {
-                record_tick(mut s, robot_voice.Mic.level())
+                record_tick(mut s, robot_voice.Mic.level(), robot_voice.Mic.band(0), robot_voice.Mic.band(1), robot_voice.Mic.band(2), robot_voice.Mic.pitch(), robot_voice.Mic.onset())
                 cmds.after(std.time.millis(RECORD_TICK_MS), Msg.RecordTick)
             }
         }
@@ -306,7 +513,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
             s.status = "Hold to talk"
         }
         Msg.HoverSet { hovered } => {
-            s.hovered = hovered
+            // Only the enter edge matters: re-roll the blob's target shape
+            // and let the spring morph toward it. Repeated `Move` messages
+            // while already hovered are ignored.
+            if hovered && !s.hovered {
+                s.hovered = true
+                s.blob_seed += 1
+            } else if !hovered {
+                s.hovered = false
+            }
         }
         Msg.EscapePressed => {
             // `cmds.fullscreen()` toggles blindly and the user can enter or
@@ -319,35 +534,118 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, robot_voice.Mic, robot_voice.Paths, robot_voice.Fullscreen, std.tasks.PoolTasks, ui.WindowHost } {
-        // Resolve where takes are saved: next to the executable, unless the
-        // binary is running from Blood's build cache (`blood run`), in which
-        // case fall back to the current directory.
-        let dir_buf: Vec<u8> = Vec.filled(1024, 0)
-        let dir_len: i64 = {
-            let s = dir_buf.slice_mut(0, 1024)
-            robot_voice.Paths.exe_dir(mut s)
-        }
-        let out_path: str = {
-            let path: str = OUT_NAME.clone()
-            if dir_len > 0 {
-                let dir = std.text.from_utf8_lossy(dir_buf.view_of()[0..dir_len.to_u64()])
-                if !dir.contains("/.cache/blood/") {
-                    path = dir
-                    path.push("/")
-                    path.push(OUT_NAME)
-                }
+/// Encode the robotized take and write it to the location the user picks.
+///
+/// The picker (`SaveLocation`) is shown on every take so the user chooses the
+/// file name explicitly each time (suggested with a timestamp). Returns the
+/// outcome the UI should show.
+///
+/// Runs on the recording worker. The native picker can only run on the UI
+/// thread (it is modal and dispatches onto the main run loop, and `ui.desktop`
+/// is not a `shareable` service), so this signals `loc_req` and blocks on
+/// `loc_ch` until the UI closure has shown the panel and sent the answer back.
+priv fn save_take(move robot: Vec<f32>, loc_req: std.sync.Channel<()>, loc_ch: std.sync.Channel<robot_voice.ChooseResult>) -> Outcome needs { std.sys.Fs } {
+    // Ask the UI thread to show the picker; the user chooses the file name.
+    let _ = loc_req.send(())
+    let answer: Option<robot_voice.ChooseResult> = try { .Some(loc_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+    let dest: Option<str> = match answer {
+        .Some(robot_voice.ChooseResult.Chosen { path }) => .Some(path),
+        _ => .None,
+    }
+    match dest {
+        .None => Outcome.Cancelled,
+        .Some(path) => {
+            try {
+                let wav = audio.encode_wav_mono_i16(robot.view_of(), SR)?
+                let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, wav)?
+                Outcome.Saved { path }
+            } catch {
+                audio.Error { .. } => Outcome.WriteFailed { reason: "could not encode the audio" }
+                std.sys.IoError { kind, .. } => Outcome.WriteFailed { reason: kind.message() }
             }
-            path
         }
+    }
+}
+
+/// Zero-pad a time component to two digits ("9" -> "09").
+priv fn pad2(v: u8) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+/// The suggested take file name with a macOS-screenshot-style timestamp:
+/// "robot_voice 2024-01-15 at 10.30.45.wav". Falls back to the plain default
+/// name when the local time cannot be resolved.
+priv fn take_file_name() -> str needs { std.sys.Clock } {
+    let dt: Option<std.time.DateTime> = try { .Some(std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match dt {
+        .Some(dt) => {
+            let year = dt.date.year
+            let month = pad2(dt.date.month)
+            let day = pad2(dt.date.day)
+            let hour = pad2(dt.time.hour)
+            let minute = pad2(dt.time.minute)
+            let second = pad2(dt.time.second)
+            "robot_voice $year-$month-$day at $hour.$minute.$second.wav"
+        }
+        .None => OUT_NAME.clone()
+    }
+}
+
+/// If the recording worker is waiting for a save location, show the native
+/// picker and hand the answer back over `loc_ch`.
+///
+/// The picker is modal and may only run on the UI thread, so the worker signals
+/// `loc_req` and blocks; this is called from the `ui.app.run` closure on every
+/// message to pick the request up. Keeping it here — rather than in `update` —
+/// leaves the state machine free of native side effects. Remembering the chosen
+/// location also happens here: resolving the home directory needs `std.sys.Env`,
+/// which the recording worker may not reach.
+priv fn ask_location(mut loc_req_rx: std.sync.Receiver<()>, mut loc_sink: std.sync.Sink<robot_voice.ChooseResult>) -> bool needs { robot_voice.SaveLocation, std.sys.Clock } {
+    match loc_req_rx.try_recv() {
+        Ok(()) => {
+            let req = robot_voice.SaveRequest {
+                default_name: take_file_name(),
+                extensions: ["wav"],
+                last_directory: .None,
+            }
+            let result = robot_voice.SaveLocation.choose(move req)
+            let _ = loc_sink.try_send(result)
+            true
+        }
+        Err(_) => false
+    }
+}
+
+/// The name the "saved" toast shows for a take written to `path`: the path's
+/// last component — the name the user picked in the save dialog. Odd paths
+/// (the panel always returns a file name) fall back to the default output
+/// name rather than showing an empty toast.
+priv fn display_name(path: str) -> str {
+    try { std.path.file_name(path)? } catch { std.NotFound { .. } => OUT_NAME.clone() }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, robot_voice.Mic, robot_voice.Fullscreen, robot_voice.Sound, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, robot_voice.SaveLocation.Desktop } {
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let ui_res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let ui_cmd_sink = std.sync.Channel.sink(cmd_ch)
+        // Save-location handoff between the worker and the UI thread. The
+        // worker signals `loc_req` and blocks on `loc_ch`; the UI closure shows
+        // the native picker (UI thread only) and answers over `loc_ch`.
+        let loc_req_ch = std.sync.Channel.unbounded<()>()
+        let loc_ch = std.sync.Channel.unbounded<robot_voice.ChooseResult>()
+        let loc_req_rx = std.sync.Channel.with_receiver(loc_req_ch, |r| r.share())
+        let loc_sink = std.sync.Channel.sink(loc_ch)
         let state = initial()
         scope {
             let worker = fork {
+                // The path of the most recently saved take, for the Reveal action.
+                let last_saved: Option<str> = .None
                 loop {
                     let .Some(cmd) = next_cmd(cmd_ch) else { break }
                     match cmd {
@@ -365,41 +663,69 @@ pub fn main() -> u8 {
                             } else {
                                 buf.truncate(n.to_u64())
                                 let robot = robot_voice.robotize(buf.view_of(), SR, CARRIER_HZ)
-                                try {
-                                    let wav = audio.encode_wav_mono_i16(robot.view_of(), SR)?
-                                    std.sys.Fs.write(out_path, wav)?
-                                    Outcome.Saved
-                                } catch {
-                                    audio.Error { .. } => Outcome.WriteFailed
-                                    std.sys.IoError { .. } => Outcome.WriteFailed
-                                }
+                                save_take(move robot, loc_req_ch, loc_ch)
+                            }
+                            // Remember where this take landed so Reveal can open it.
+                            match outcome {
+                                Outcome.Saved { path } => last_saved = .Some(path.clone()),
+                                _ => {}
                             }
                             let _ = res_ch.send(outcome)
+                        }
+                        Cmd.PlayTick => {
+                            // Success confirmation tick; asynchronous, so the
+                            // worker never blocks on it.
+                            robot_voice.Sound.play_tick()
                         }
                         Cmd.Reveal => {
                             // Reveal the saved take in Finder; `-R` selects the file.
                             // Runs on the worker so the UI loop never blocks on the spawn.
                             // Best-effort: the take is already saved, so a failed reveal
                             // just yields `false` rather than surfacing an error.
-                            let open_cmd = std.sys.command("open")
-                            std.sys.arg(mut open_cmd, "-R")
-                            std.sys.arg(mut open_cmd, out_path)
-                            let _revealed: bool = try { std.sys.Process.run_status(open_cmd)?; true } catch { std.sys.IoError { .. } => false }
+                            match last_saved {
+                                .Some(path) => {
+                                    let open_cmd = std.sys.command("open")
+                                    std.sys.arg(mut open_cmd, "-R")
+                                    std.sys.arg(mut open_cmd, path)
+                                    let _revealed: bool = try { std.sys.Process.run_status(open_cmd)?; true } catch { std.sys.IoError { .. } => false }
+                                }
+                                .None => {}
+                            }
                         }
                     }
                 }
             }
-            let code = ui.app.run("Voice Changer", 480.0, 280.0, state, draw, |mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
-                update(mut s, move msg, mut cmds, mut ui_res_rx, mut ui_cmd_sink)
+            // Window title: keep in sync with ROBOT_VOICE_APP_NAME (the build
+            // scripts' APP_NAME default). It is compiled in — the app cannot
+            // read the env var or Info.plist at runtime.
+            let code = ui.app.run("Robot Voice", 480.0, 280.0, state, draw, |mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+                // Serve any pending save-location request first: the picker is
+                // modal and must run on this (UI) thread.
+                if ask_location(mut loc_req_rx, mut loc_sink) {
+                    // The picker ran modally inside this invocation — which can
+                    // span seconds — so re-arm the outcome poll on a fresh timer
+                    // event. Processing the take here would anchor the toast and
+                    // flash timers to the pre-picker tick, firing them instantly.
+                    cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+                } else {
+                    update(mut s, move msg, mut cmds, mut ui_res_rx, mut ui_cmd_sink)
+                }
             })
             robot_voice.Mic.quit()
             std.sync.Channel.close(cmd_ch)
             std.sync.Channel.close(res_ch)
+            // Wake the worker if it is blocked waiting for a save location.
+            std.sync.Channel.close(loc_req_ch)
+            std.sync.Channel.close(loc_ch)
             let _ = std.tasks.Task.join(move worker)
             std.sync.Channel.release(move cmd_ch)
             std.sync.Channel.release(move res_ch)
+            std.sync.Channel.release(move loc_req_ch)
+            std.sync.Channel.release(move loc_ch)
             std.sync.Sink.release(move ui_cmd_sink)
+            std.sync.Sink.release(move loc_sink)
             std.sync.Receiver.release(move ui_res_rx)
+            std.sync.Receiver.release(move loc_req_rx)
             code
         }
     }

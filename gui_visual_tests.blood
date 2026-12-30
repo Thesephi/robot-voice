@@ -7,12 +7,13 @@ namespace robot_voice.gui
 // so layout and behavior regressions are caught by `blood test` alone.
 //
 // Coverage:
-//   - the record button stays centered in the viewport;
-//   - the ring canvas fills the 200x200 area around the button during recording;
+//   - the record button (blob) stays centered in the viewport;
+//   - the pulsing ring canvas fills the 200x200 area around the button during
+//     recording;
 //   - the saved toast renders its message and both action buttons, and yields the
 //     status line;
 //   - the saved-confirmation ring appears only in the JustSaved phase;
-//   - the record-tick audio smoothing math.
+//   - the hover-morph spring target and the record-tick audio smoothing math.
 
 /// Absolute difference between two floats, for tolerant comparisons.
 priv fn fdiff(a: f32, b: f32) -> f32 {
@@ -47,6 +48,28 @@ test "record button is centered in the viewport" {
     let cy = r.y + r.h * 0.5
     assert near(cx, 240.0, 0.5)
     assert near(cy, 140.0, 0.5)
+}
+
+test "blob canvas fills the 200x200 wave ring around the button" {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<Msg>(480.0, 280.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(initial(), mut sh, ui.OutlineText {}, draw)
+    let blob = ui.key("root").child("btn_area").child("wave").child("blob_canvas")
+    let .Some(r) = w.rect_of(blob) else {
+        assert false
+        return
+    }
+    assert near(r.w, 200.0, 0.5)
+    assert near(r.h, 200.0, 0.5)
+    // Concentric with the button.
+    let ptt = ui.key("root").child("btn_area").child("wave").child("btn_wrap").child("ptt")
+    let .Some(pr) = w.rect_of(ptt) else {
+        assert false
+        return
+    }
+    assert near(r.x + r.w * 0.5, pr.x + pr.w * 0.5, 0.5)
+    assert near(r.y + r.h * 0.5, pr.y + pr.h * 0.5, 0.5)
 }
 
 test "ring canvas fills the 200x200 wave ring around the button" {
@@ -167,20 +190,74 @@ test "saved confirmation ring appears only in the JustSaved phase" {
 }
 
 // ---------------------------------------------------------------------------
+// Pure logic: the hover-morph spring target.
+// ---------------------------------------------------------------------------
+
+test "blob morph target is armed only when hovered and idle" {
+    let s = initial()
+    // Idle, not hovered: calm base shape.
+    assert near(blob_morph_target(s), 0.0, 0.0001)
+    // Idle, hovered: morph toward the random hover shape.
+    s.hovered = true
+    assert near(blob_morph_target(s), 1.0, 0.0001)
+    // Hovered but recording: the voice drives the blob, not the hover morph.
+    s.phase = Phase.Recording
+    assert near(blob_morph_target(s), 0.0, 0.0001)
+    // Not hovered, recording: still calm.
+    s.hovered = false
+    assert near(blob_morph_target(s), 0.0, 0.0001)
+}
+
+// ---------------------------------------------------------------------------
 // Pure logic: the record-tick audio smoothing.
 // ---------------------------------------------------------------------------
 
 test "record level swells fast and settles slow" {
     let s = initial()
     // A loud input (raw RMS clamps to 1.0) attacks quickly: 0 + (1-0)*0.4 = 0.4.
-    record_tick(mut s, 1.0)
+    record_tick(mut s, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     assert near(s.audio_level, 0.4, 0.001)
     // Silence releases slowly: 0.4 + (0-0.4)*0.12 = 0.352.
-    record_tick(mut s, 0.0)
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     assert near(s.audio_level, 0.352, 0.001)
-    // The release step is much smaller than the attack step — the rings settle
+    // The release step is much smaller than the attack step — the blob settles
     // back gradually instead of snapping.
     assert s.audio_level > 0.3
+}
+
+test "record bands normalize into a spectral balance" {
+    let s = initial()
+    // Bass-only input: the low band is pushed toward 1.0, the others toward 0.
+    record_tick(mut s, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+    assert s.band0 > s.band1
+    assert s.band0 > s.band2
+    assert s.band0 > 0.34
+    // A fresh state with equal bands stays balanced around a third each.
+    let e = initial()
+    record_tick(mut e, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0)
+    assert near(e.band0, e.band1, 0.02)
+    assert near(e.band1, e.band2, 0.02)
+}
+
+test "record pitch holds through unvoiced gaps" {
+    let s = initial()
+    // First voiced estimate snaps in (no previous value to smooth from).
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 200.0, 0.0)
+    assert near(s.pitch, 200.0, 0.001)
+    // An unvoiced gap (pitch 0) holds the last value instead of snapping to zero.
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert near(s.pitch, 200.0, 0.001)
+    // A new voiced estimate smooths toward it: 200 + (150-200)*0.24 = 188.
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 150.0, 0.0)
+    assert near(s.pitch, 188.0, 0.001)
+}
+
+test "record onset passes through directly" {
+    let s = initial()
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5)
+    assert near(s.onset, 0.5, 0.001)
+    record_tick(mut s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert near(s.onset, 0.0, 0.001)
 }
 
 // ---------------------------------------------------------------------------
@@ -191,18 +268,23 @@ test "record level swells fast and settles slow" {
 // the linear handles the same way `main` does.
 // ---------------------------------------------------------------------------
 
-test "hover enter and leave update the hover state" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+test "hover enter and leave drive the blob morph state" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
         let cmd_sink = std.sync.Channel.sink(cmd_ch)
         let s = initial()
         let cmds = ui.Cmds.new<Msg>()
-        // Enter: set hovered.
+        let seed0 = s.blob_seed
+        // Enter: arm the morph and re-roll the target shape.
         update(mut s, Msg.HoverSet { hovered: true }, mut cmds, mut res_rx, mut cmd_sink)
         assert s.hovered
-        // Leave: clear hovered.
+        assert s.blob_seed == seed0 + 1
+        // Repeated moves while already hovered are collapsed: no re-roll.
+        update(mut s, Msg.HoverSet { hovered: true }, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.blob_seed == seed0 + 1
+        // Leave: disarm the morph.
         update(mut s, Msg.HoverSet { hovered: false }, mut cmds, mut res_rx, mut cmd_sink)
         assert !s.hovered
         std.sync.Channel.close(cmd_ch)
@@ -215,7 +297,7 @@ test "hover enter and leave update the hover state" {
 }
 
 test "a full take runs press, release, save, toast, and timer cleanup" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
@@ -231,7 +313,7 @@ test "a full take runs press, release, save, toast, and timer cleanup" {
         assert s.phase == Phase.Processing
         // The worker saves the take; the next tick picks the result up and raises
         // the toast.
-        let _ = res_ch.send(Outcome.Saved)
+        let _ = res_ch.send(Outcome.Saved { path: "/tmp/robot_voice.wav" })
         update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
         assert s.phase == Phase.JustSaved
         assert s.toast_visible
@@ -253,7 +335,7 @@ test "a full take runs press, release, save, toast, and timer cleanup" {
 }
 
 test "stale flash and toast timers from an earlier take are ignored" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
@@ -283,7 +365,7 @@ test "stale flash and toast timers from an earlier take are ignored" {
 }
 
 test "a failed outcome returns to idle with an error message" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
@@ -306,7 +388,7 @@ test "a failed outcome returns to idle with an error message" {
 }
 
 test "reveal and dismiss hide the toast" {
-    provide { robot_voice.Mic, robot_voice.Fullscreen } {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
         let res_ch = std.sync.Channel.unbounded<Outcome>()
         let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
         let cmd_ch = std.sync.Channel.unbounded<Cmd>()
@@ -323,6 +405,50 @@ test "reveal and dismiss hide the toast" {
         update(mut s, Msg.DismissToast, mut cmds, mut res_rx, mut cmd_sink)
         assert !s.toast_visible
         assert s.status == "Hold to talk"
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+test "toast and flash lifetimes follow the wall-clock deadline, not timer messages" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        s.phase = Phase.Processing
+        // Move the sim clock off zero so the anchored deadline is observable.
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        // The worker saves the take; the tick raises the toast and anchors the
+        // deadline to the wall clock. The first take's tick chain ran the modal
+        // picker, so `cmds.after` timers anchored to it would fire instantly and
+        // hide the toast before it rendered — the deadline must live in the state.
+        let _ = res_ch.send(Outcome.Saved { path: "/tmp/robot_voice.wav" })
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.JustSaved
+        assert s.toast_visible
+        assert s.saved_at_ns != 0
+        // A tick before the flash deadline keeps the ring up and re-arms the
+        // deadline driver.
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.JustSaved
+        assert s.toast_visible
+        // Past the flash deadline the ring settles, but the toast stays up.
+        std.sys.Clock.Test.advance(std.time.millis(FLASH_MS))
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.Idle
+        assert s.toast_visible
+        // Past the toast deadline the toast auto-dismisses and the driver stops.
+        std.sys.Clock.Test.advance(std.time.millis(TOAST_MS))
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.toast_visible
+        assert s.saved_at_ns == 0
         std.sync.Channel.close(cmd_ch)
         std.sync.Channel.close(res_ch)
         std.sync.Channel.release(move cmd_ch)

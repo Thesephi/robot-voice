@@ -1,5 +1,6 @@
-# Build artifacts (produced by build.sh)
+# Build artifacts (produced by build.sh / build-mas.sh)
 release/
+release-mas/
 gui
 
 # Recording output

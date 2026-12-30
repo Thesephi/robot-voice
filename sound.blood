@@ -1,0 +1,10 @@
+namespace robot_voice
+
+/// Short confirmation sound (macOS only).
+pub shareable extern service Sound {
+    /// Plays a short "tick" confirmation sound (the stock macOS Tink sound)
+    /// asynchronously. The GUI plays it when a recording is saved. Safe to call
+    /// from the UI thread; a silent no-op if the sound file is unavailable.
+    @target(os: "macos")
+    fn play_tick() = "robot_play_tick";
+}
