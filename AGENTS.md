@@ -4,6 +4,13 @@
 microphone, applies a robotic ring-modulation filter, and saves a WAV. Two entries:
 the GUI `robot_voice.gui.main` (package default) and the CLI `robot_voice.main`.
 
+## Spec-driven development
+
+`SPEC.md` at the repo root is the source of truth for what the app does. Change
+behavior spec-first: edit `SPEC.md`, then make the implementation and tests
+conform to it. This file covers tooling and workflow only; `README.md` stays
+user-facing. Neither may contradict the spec.
+
 ## Setup
 
 - `export PATH="$HOME/.blood/bin:$PATH"` — run every command from the package root
@@ -78,13 +85,11 @@ Mac App Store channel.
 
 ## WAV save location
 
-The GUI saves each take where the user chose. On the first take the worker signals
-`loc_req` and blocks on `loc_ch`; the `ui.app.run` closure serves the request via
-`ask_location`, which shows the native save panel (`ui.desktop.save_file` — it may
-only run on the UI thread) and remembers the choice in
-`~/Library/Application Support/Robot Voice/save_location.txt`. Later takes write
-silently to the remembered path (still one overwritten `robot_voice.wav`-style file).
-`robot_voice.SaveLocation` is the platform seam: desktop builds provide
-`SaveLocation.Desktop`; an iOS/Android build would provide its own layer. The CLI
-writes to the `[OUT.wav]` argument, defaulting to `robot_voice.wav` in the working
-directory (no picker).
+The GUI shows the native save panel on **every** take — nothing is remembered
+between takes (see `SPEC.md` FR-S1). The worker signals `loc_req` and blocks on
+`loc_ch`; the `ui.app.run` closure serves the request via `ask_location`, which
+shows the panel (`ui.desktop.save_file` — it may only run on the UI thread) with
+a timestamped suggested name. `robot_voice.SaveLocation` is the platform seam:
+desktop builds provide `SaveLocation.Desktop`; an iOS/Android build would provide
+its own layer. The CLI writes to the `[OUT.wav]` argument, defaulting to
+`robot_voice.wav` in the working directory (no picker).
