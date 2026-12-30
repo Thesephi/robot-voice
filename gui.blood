@@ -68,6 +68,17 @@ pub enum Phase {
     JustSaved
 }
 
+/// What the floating toast reports — drives its icon and accent color.
+@derive(Copy, Eq)
+pub enum ToastKind {
+    /// A take was written: pink checkmark, "Saved <name>", Show in Finder.
+    Saved
+    /// The user dismissed the save picker: amber warning triangle.
+    Warning
+    /// Writing the take failed: red error circle.
+    Error
+}
+
 pub struct State {
     phase: Phase
     status: str
@@ -83,6 +94,16 @@ pub struct State {
     /// File name shown in the "saved" toast: the name the user picked in the
     /// save dialog (the default output name until the first save).
     saved_name: str
+    /// Which kind of toast is up — saved confirmation, cancelled warning, or
+    /// failed error. Only meaningful while `toast_visible`.
+    toast_kind: ToastKind
+    /// Message body for the non-saved toasts ("Save cancelled", "Save failed: …").
+    toast_msg: str
+    /// One-shot guard: whether the startup keyboard-focus grant on the record
+    /// button has been issued. Spacebar push-to-talk only reaches the button's
+    /// `on_input` while it holds keyboard focus, so the app focuses it once at
+    /// startup (and again after toast dismissal, which can move focus away).
+    init_focus_done: bool
     /// Whether the pointer is over the record button.
     hovered: bool
     /// Smoothed 0..1 microphone level while recording; drives ring intensity.
@@ -112,6 +133,13 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         // the engine's fullscreen command is a blind toggle, so the handler
         // checks the real state via the FFI query first.
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapePressed)
+        // Spacebar push-to-talk fallback: a window-level binding fires even
+        // before the record button holds keyboard focus, so the very first
+        // Space press works on a cold start. The Press handler grants the
+        // button focus, so the matching key release reaches its `on_input`;
+        // once focused, the button's own handler claims Space first and this
+        // binding stays out of the way.
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Press)
         // Status layer (declared first = behind): pinned to the viewport bottom.
         // Hidden while the toast is up so the two never overlap.
         v.col("status_bar", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
@@ -174,6 +202,15 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                             ui.InputKind.Down { .. } => .Send(Msg.Press),
                             ui.InputKind.Up { .. } => .Send(Msg.Release),
                             ui.InputKind.Cancel => .Send(Msg.Release),
+                            // Spacebar push-to-talk: the same touchpoints as the
+                            // pointer — press starts the take, release stops it and
+                            // opens the save dialog. The engine delivers keys (and
+                            // key releases) only while this node holds keyboard
+                            // focus, which the app grants at startup and restores
+                            // after toast dismissal. OS auto-repeat re-sends Press,
+                            // which the phase guard in `update` ignores.
+                            ui.InputKind.Key { key, .. } => if key == ui.KeyIn.Space { .Send(Msg.Press) } else { .Pass },
+                            ui.InputKind.KeyUp { key } => if key == ui.KeyIn.Space { .Send(Msg.Release) } else { .Pass },
                             // Hover enter/leave track the pointer over the button.
                             // `Move` fires repeatedly while over the button; the
                             // handler just re-sets the flag, so repeats are harmless.
@@ -188,33 +225,51 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         // Toast layer (declared last = frontmost): floating confirmation pill with a
         // reveal-in-Finder action. `overlay` draws it above the button; `blocks_input:
         // false` keeps it from swallowing presses meant for the button behind it.
+        // Cancelled and failed takes reuse the same pill with a warning/error tint.
         if s.toast_visible {
+            // Per-kind icon and accent: the saved toast keeps the app's pink
+            // checkmark; cancelled gets an amber warning triangle, a failed write
+            // a red error circle. The border picks up the same accent, faintly.
+            let (toast_icon, toast_accent, toast_border): (str, ui.Color, ui.Color) = match s.toast_kind {
+                ToastKind.Saved => ("checkmark.fill", ui.Color.srgb(253, 71, 96, 1.0), ui.Color.srgb(255, 255, 255, 0.12))
+                ToastKind.Warning => ("exclamationmark.triangle.fill", ui.Color.srgb(255, 179, 64, 1.0), ui.Color.srgb(255, 179, 64, 0.35))
+                ToastKind.Error => ("xmark.circle.fill", ui.Color.srgb(255, 92, 92, 1.0), ui.Color.srgb(255, 92, 92, 0.35))
+            }
             let toast_layer_st = v.style(ui.Style { overlay: true, blocks_input: false })
             v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: toast_layer_st }) { mut v =>
                 let pill_st = v.style(ui.Style {
                     corners: ui.CornerShape.Capsule
                     bg: .Some(ui.Color.srgb(74, 74, 84, 1.0))
                     border_w: 1.0
-                    border: .Some(ui.Color.srgb(255, 255, 255, 0.12))
+                    border: .Some(toast_border)
                     pad: ui.Insets.xy(14.0, 9.0)
                     shadow_blur: 24.0
                     shadow_dy: 6.0
                     shadow_alpha: 0.35
                 })
                 v.row("toast_pill", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: pill_st }) { mut v =>
-                    v.system_symbol("toast_check", "checkmark.fill", 15.0, 0.0, 1, ui.IconTint.Color { color: ui.Color.srgb(253, 71, 96, 1.0) })
-                    let toast_text: str = "Saved "
-                    toast_text.push(s.saved_name)
+                    v.system_symbol("toast_check", toast_icon, 15.0, 0.0, 1, ui.IconTint.Color { color: toast_accent })
+                    let toast_text: str = match s.toast_kind {
+                        ToastKind.Saved => {
+                            let saved_text: str = "Saved "
+                            saved_text.push(s.saved_name)
+                            saved_text
+                        }
+                        _ => s.toast_msg.clone()
+                    }
                     let msg_st = v.style(ui.Style { color: .Some(ui.Color.srgb(235, 235, 240, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
                     v.text("toast_msg", toast_text, msg_st)
-                    let reveal_st = v.style(ui.Style {
-                        bg: .Some(ui.Color.srgb(255, 255, 255, 0.10))
-                        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
-                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                        pad: ui.Insets.xy(10.0, 5.0)
-                        radius: 8.0
-                    })
-                    v.button_styled("reveal", "Show in Finder", reveal_st, Msg.Reveal)
+                    // Only a saved take has a file to reveal.
+                    if s.toast_kind == ToastKind.Saved {
+                        let reveal_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.srgb(255, 255, 255, 0.10))
+                            color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+                            font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                            pad: ui.Insets.xy(10.0, 5.0)
+                            radius: 8.0
+                        })
+                        v.button_styled("reveal", "Show in Finder", reveal_st, Msg.Reveal)
+                    }
                     let dismiss_st = v.style(ui.Style {
                         bg: .Some(ui.Color.clear())
                         color: .Some(ui.Color.srgb(160, 160, 168, 1.0))
@@ -231,7 +286,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 /// The app's starting state: idle, prompting the user to hold to talk. Shared by
 /// `main` and the tests so both begin from the same state.
 pub fn initial() -> State {
-    State { phase: Phase.Idle, status: "Hold to talk", toast_visible: false, saved_gen: 0, saved_at_ns: 0, saved_name: OUT_NAME.clone(), hovered: false, audio_level: 0.0 }
+    State { phase: Phase.Idle, status: "hold 🎙️ (or Space) to talk", toast_visible: false, saved_gen: 0, saved_at_ns: 0, saved_name: OUT_NAME.clone(), toast_kind: ToastKind.Saved, toast_msg: "", init_focus_done: false, hovered: false, audio_level: 0.0 }
 }
 
 /// Advances the recording audio analysis by one RecordTick. `level` is the raw mic RMS.
@@ -245,12 +300,40 @@ pub fn record_tick(mut s: State, level: f32) {
     s.audio_level += (raw - s.audio_level) * coeff
 }
 
+/// Raises the floating toast for a take that finished without saving (the user
+/// cancelled the picker, or the write failed). Reuses the saved toast's
+/// wall-clock deadline machinery, so it auto-dismisses on the same schedule;
+/// the caller arms the tick chain that enforces it. There is no flash — the
+/// button never entered `JustSaved` for these outcomes.
+priv fn raise_toast(mut s: State, kind: ToastKind, move msg: str) needs { std.sys.Clock } {
+    s.saved_gen += 1
+    s.toast_visible = true
+    s.toast_kind = kind
+    s.toast_msg = msg
+    s.saved_at_ns = std.time.wall_ns()
+}
+
+/// The record button's Id — the node that must hold keyboard focus for the
+/// spacebar to reach its `on_input`. Mirrors the container path in `draw`.
+priv fn ptt_id() -> ui.Id {
+    ui.key("root").child("btn_area").child("wave").child("btn_wrap").child("ptt")
+}
+
 /// The app's message handler — the only place state changes. Pulled out of `main`'s
 /// `ui.app.run` closure so the state machine (hover state, record smoothing, the
 /// saved toast and its timers) can be driven headlessly in tests. `res_rx` carries the
 /// worker's outcome and `cmd_sink` carries commands back to it; both are borrowed, not
 /// consumed, so the handler can run once per message.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: std.sync.Receiver<Outcome>, mut cmd_sink: std.sync.Sink<Cmd>) needs { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock } {
+    // Grant the record button keyboard focus once at startup: the engine only
+    // delivers keys (and key releases) to focused nodes, so without this the
+    // spacebar would do nothing until the user clicked the button first. An
+    // id that does not resolve yet parks until the first frame exists, so this
+    // is safe on the very first message.
+    if !s.init_focus_done {
+        s.init_focus_done = true
+        cmds.focus(ptt_id())
+    }
     match move msg {
         Msg.Press => {
             if s.phase == Phase.Idle || s.phase == Phase.JustSaved {
@@ -279,11 +362,22 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
                 let elapsed = std.time.wall_ns() - s.saved_at_ns
                 if s.phase == Phase.JustSaved && elapsed >= FLASH_MS * 1_000_000 {
                     s.phase = Phase.Idle
-                    s.status = "Hold to talk"
+                    s.status = "hold 🎙️ (or Space) to talk"
                 }
                 if elapsed >= TOAST_MS * 1_000_000 {
                     s.toast_visible = false
                     s.saved_at_ns = 0
+                    // The outcome message lived in the toast; hand the status
+                    // line back to the standing hint so a cancelled or failed
+                    // take does not linger there. Guarded so a stale deadline
+                    // from an earlier take cannot clobber a take in flight.
+                    if s.phase == Phase.Idle {
+                        s.status = "hold 🎙️ (or Space) to talk"
+                    }
+                    // Hand keyboard focus back to the button so the spacebar
+                    // keeps recording after the toast goes away — dismissing it
+                    // may have moved focus onto one of its buttons.
+                    cmds.focus(ptt_id())
                 } else {
                     cmds.after(std.time.millis(TICK_MS), Msg.Tick)
                 }
@@ -295,6 +389,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
                         s.phase = Phase.JustSaved
                         s.status = ""
                         s.toast_visible = true
+                        s.toast_kind = ToastKind.Saved
                         s.saved_name = display_name(path)
                         // Ask the worker to play the success tick; keeping the
                         // side effect off the UI thread (and out of `update`)
@@ -309,10 +404,21 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
                     }
                     Ok(Outcome.MicFailed) => { s.status = "Microphone capture failed"; s.phase = Phase.Idle }
                     Ok(Outcome.Empty) => { s.status = "Nothing recorded — hold while talking"; s.phase = Phase.Idle }
-                    Ok(Outcome.WriteFailed { reason }) => { s.status = "Save failed: $reason"; s.phase = Phase.Idle }
-                    Ok(Outcome.Cancelled) => { s.status = "Save cancelled"; s.phase = Phase.Idle }
+                    Ok(Outcome.WriteFailed { reason }) => {
+                        let m: str = "Save failed: $reason"
+                        s.status = m.clone()
+                        s.phase = Phase.Idle
+                        raise_toast(mut s, ToastKind.Error, m)
+                        cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+                    }
+                    Ok(Outcome.Cancelled) => {
+                        s.status = "Save cancelled"
+                        s.phase = Phase.Idle
+                        raise_toast(mut s, ToastKind.Warning, "Save cancelled")
+                        cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+                    }
                     Err(std.sync.TryRecvError.Empty) => cmds.after(std.time.millis(TICK_MS), Msg.Tick)
-                    Err(std.sync.TryRecvError.Closed) => { s.phase = Phase.Idle; s.status = "Hold to talk" }
+                    Err(std.sync.TryRecvError.Closed) => { s.phase = Phase.Idle; s.status = "hold 🎙️ (or Space) to talk" }
                 }
             }
         }
@@ -325,7 +431,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
         Msg.FlashDone { gen } => {
             if s.phase == Phase.JustSaved && gen == s.saved_gen {
                 s.phase = Phase.Idle
-                s.status = "Hold to talk"
+                s.status = "hold 🎙️ (or Space) to talk"
             }
         }
         Msg.ToastTimeout { gen } => {
@@ -336,11 +442,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut res_rx: s
         Msg.Reveal => {
             let _ = cmd_sink.try_send(Cmd.Reveal)
             s.toast_visible = false
-            s.status = "Hold to talk"
+            s.status = "hold 🎙️ (or Space) to talk"
+            // The click that revealed may have moved focus onto this button;
+            // hand it back so the spacebar keeps recording.
+            cmds.focus(ptt_id())
         }
         Msg.DismissToast => {
             s.toast_visible = false
-            s.status = "Hold to talk"
+            s.status = "hold 🎙️ (or Space) to talk"
+            cmds.focus(ptt_id())
         }
         Msg.HoverSet { hovered } => {
             s.hovered = hovered

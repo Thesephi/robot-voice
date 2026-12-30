@@ -12,7 +12,12 @@ namespace robot_voice.gui
 //     recording;
 //   - the saved toast renders its message and both action buttons, and yields the
 //     status line;
+//   - cancelled and failed takes raise warning/error-tinted toasts without the
+//     reveal action, on the same auto-dismiss deadline;
 //   - the saved-confirmation ring appears only in the JustSaved phase;
+//   - spacebar push-to-talk: keys reach the record button's `on_input` only while
+//     it holds keyboard focus, which `update` grants at startup and restores
+//     after toast dismissal;
 //   - the record-tick audio smoothing math.
 
 /// Absolute difference between two floats, for tolerant comparisons.
@@ -240,7 +245,7 @@ test "a full take runs press, release, save, toast, and timer cleanup" {
         // The flash timer settles the button back to idle.
         update(mut s, Msg.FlashDone { gen: 1 }, mut cmds, mut res_rx, mut cmd_sink)
         assert s.phase == Phase.Idle
-        assert s.status == "Hold to talk"
+        assert s.status == "hold 🎙️ (or Space) to talk"
         // The toast timer auto-dismisses the toast.
         update(mut s, Msg.ToastTimeout { gen: 1 }, mut cmds, mut res_rx, mut cmd_sink)
         assert !s.toast_visible
@@ -318,12 +323,12 @@ test "reveal and dismiss hide the toast" {
         s.toast_visible = true
         update(mut s, Msg.Reveal, mut cmds, mut res_rx, mut cmd_sink)
         assert !s.toast_visible
-        assert s.status == "Hold to talk"
+        assert s.status == "hold 🎙️ (or Space) to talk"
         // Dismiss hides the toast too.
         s.toast_visible = true
         update(mut s, Msg.DismissToast, mut cmds, mut res_rx, mut cmd_sink)
         assert !s.toast_visible
-        assert s.status == "Hold to talk"
+        assert s.status == "hold 🎙️ (or Space) to talk"
         std.sync.Channel.close(cmd_ch)
         std.sync.Channel.close(res_ch)
         std.sync.Channel.release(move cmd_ch)
@@ -368,6 +373,263 @@ test "toast and flash lifetimes follow the wall-clock deadline, not timer messag
         update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
         assert !s.toast_visible
         assert s.saved_at_ns == 0
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toast kinds: cancelled and failed takes reuse the floating pill with a
+// warning/error tint instead of only a status-line message.
+// ---------------------------------------------------------------------------
+
+test "a cancelled picker raises a warning toast that auto-dismisses" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        s.phase = Phase.Processing
+        // Move the sim clock off zero so the anchored deadline is observable.
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let _ = res_ch.send(Outcome.Cancelled)
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        // The status line still carries the message …
+        assert s.phase == Phase.Idle
+        assert s.status == "Save cancelled"
+        // … and so does the toast, amber-tinted, anchored to the wall clock.
+        assert s.toast_visible
+        assert s.toast_kind == ToastKind.Warning
+        assert s.toast_msg == "Save cancelled"
+        assert s.saved_at_ns != 0
+        // The toast rides the same auto-dismiss deadline as the saved one.
+        std.sys.Clock.Test.advance(std.time.millis(TOAST_MS))
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.toast_visible
+        assert s.saved_at_ns == 0
+        // The status line goes back to the standing hint — the outcome message
+        // lived in the toast and must not linger underneath it.
+        assert s.status == "hold 🎙️ (or Space) to talk"
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+test "a failed write raises an error toast carrying the reason" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        s.phase = Phase.Processing
+        // Move the sim clock off zero so the anchored deadline is observable.
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let _ = res_ch.send(Outcome.WriteFailed { reason: "disk full" })
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.phase == Phase.Idle
+        assert s.status == "Save failed: disk full"
+        assert s.toast_visible
+        assert s.toast_kind == ToastKind.Error
+        assert s.toast_msg == "Save failed: disk full"
+        assert s.saved_at_ns != 0
+        // Once the toast auto-dismisses, the status line returns to the hint.
+        std.sys.Clock.Test.advance(std.time.millis(TOAST_MS))
+        update(mut s, Msg.Tick, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.toast_visible
+        assert s.status == "hold 🎙️ (or Space) to talk"
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+test "warning and error toasts render without the reveal action" {
+    // Warning kind: the pill, its message, and the dismiss button are laid out;
+    // there is no file to reveal for a cancelled take.
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<Msg>(480.0, 280.0)
+    w.prefer(.Instant)
+    let s = initial()
+    s.toast_visible = true
+    s.toast_kind = ToastKind.Warning
+    s.toast_msg = "Save cancelled"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let pill = ui.key("root").child("toast_layer").child("toast_pill")
+    let .Some(pr) = w.rect_of(pill) else {
+        assert false
+        return
+    }
+    assert pr.w > 0.0 && pr.h > 0.0
+    assert w.rect_of(pill.child("toast_msg")) is .Some(_)
+    assert w.rect_of(pill.child("dismiss")) is .Some(_)
+    assert w.rect_of(pill.child("reveal")) is .None
+    // Error kind renders too (fresh scene — see note above).
+    let sh2 = ui.FakeShell {}
+    let w2 = ui.Scene.new<Msg>(480.0, 280.0)
+    w2.prefer(.Instant)
+    let s2 = initial()
+    s2.toast_visible = true
+    s2.toast_kind = ToastKind.Error
+    s2.toast_msg = "Save failed: disk full"
+    let _ = w2.step_with(s2, mut sh2, ui.OutlineText {}, draw)
+    let pill2 = ui.key("root").child("toast_layer").child("toast_pill")
+    let .Some(pr2) = w2.rect_of(pill2) else {
+        assert false
+        return
+    }
+    assert pr2.w > 0.0 && pr2.h > 0.0
+    assert w2.rect_of(pill2.child("reveal")) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Spacebar push-to-talk: the engine delivers keys (and key releases) only to
+// nodes holding keyboard focus, so these drive the real `draw` through the
+// engine's input routing and check both the delivery and the focus grants.
+// ---------------------------------------------------------------------------
+
+/// Records the messages the engine delivers while driving the real `draw`.
+struct SpaceRec {
+    got: Vec<Msg>
+}
+
+priv fn space_draw(_s: SpaceRec, mut v: ui.View<Msg>) {
+    draw(initial(), mut v)
+}
+
+priv fn space_on(mut r: SpaceRec, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    r.got.push(msg)
+    cmds
+}
+
+test "spacebar press and release drive the record flow on a focused button" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.new<Msg>(480.0, 280.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(SpaceRec { got: [] }, mut sh, ui.OutlineText {}, space_draw)
+        let rec = SpaceRec { got: [] }
+        // Grant keyboard focus the way `update` does at startup.
+        w.input_with(mut rec, ui.Input.Focus { id: ptt_id() }, space_draw, space_on)
+        let n = rec.got.len()
+        // Space keydown (host keycode 32 = Space) starts the take.
+        let ev_down = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 32i32, b: 0i32, t_ns: 1000u64 }
+        assert sh.route_event_with(ev_down, mut w, mut rec, space_draw, space_on)
+        let after_down = rec.got.len()
+        assert after_down == n + 1u64 && rec.got[after_down - 1u64] == Msg.Press
+        // Space keyup stops it — the save dialog follows via the worker.
+        let ev_up = ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, mods: 0u32, a: 32i32, b: 0i32, t_ns: 2000u64 }
+        assert sh.route_event_with(ev_up, mut w, mut rec, space_draw, space_on)
+        let after_up = rec.got.len()
+        assert after_up == after_down + 1u64 && rec.got[after_up - 1u64] == Msg.Release
+    }
+}
+
+test "clicking the record button grants the spacebar focus" {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<Msg>(480.0, 280.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(SpaceRec { got: [] }, mut sh, ui.OutlineText {}, space_draw)
+    let ptt = ui.key("root").child("btn_area").child("wave").child("btn_wrap").child("ptt")
+    let .Some(r) = w.rect_of(ptt) else {
+        assert false
+        return
+    }
+    let rec = SpaceRec { got: [] }
+    // Click the button center (Down+Up): the pointer path starts/stops a take,
+    // and the click also grants keyboard focus.
+    w.input_with(mut rec, ui.Input.Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, space_draw, space_on)
+    w.input_with(mut rec, ui.Input.Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, space_draw, space_on)
+    let n = rec.got.len()
+    // Space keydown now reaches the button.
+    w.input_with(mut rec, ui.Input.Key { key: ui.KeyIn.Space, mods: ui.Mods {} }, space_draw, space_on)
+    let after = rec.got.len()
+    assert after == n + 1u64 && rec.got[after - 1u64] == Msg.Press
+}
+
+test "a cold space press works before the button holds focus" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.new<Msg>(480.0, 280.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(SpaceRec { got: [] }, mut sh, ui.OutlineText {}, space_draw)
+        let rec = SpaceRec { got: [] }
+        // No focus grant and no click: the window-level Space binding still
+        // delivers Press, so the first take works on a cold start.
+        let ev_down = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 32i32, b: 0i32, t_ns: 1000u64 }
+        assert sh.route_event_with(ev_down, mut w, mut rec, space_draw, space_on)
+        assert rec.got.len() == 1u64 && rec.got[0] == Msg.Press
+    }
+}
+
+test "the first message grants the record button keyboard focus once" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        // Any message triggers the one-shot grant.
+        update(mut s, Msg.HoverSet { hovered: false }, mut cmds, mut res_rx, mut cmd_sink)
+        assert s.init_focus_done
+        assert cmds.len() == 1u64
+        match cmds.pop() {
+            .Some(ui.Effect.Focus { key }) => assert key == ptt_id()
+            _ => assert false
+        }
+        // A second message grants nothing again.
+        let cmds2 = ui.Cmds.new<Msg>()
+        update(mut s, Msg.HoverSet { hovered: false }, mut cmds2, mut res_rx, mut cmd_sink)
+        assert cmds2.is_empty()
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Receiver.release(move res_rx)
+    }
+}
+
+test "dismissing the toast hands focus back to the record button" {
+    provide { robot_voice.Mic, robot_voice.Fullscreen, std.sys.Clock.Test } {
+        let res_ch = std.sync.Channel.unbounded<Outcome>()
+        let res_rx = std.sync.Channel.with_receiver(res_ch, |r| r.share())
+        let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+        let cmd_sink = std.sync.Channel.sink(cmd_ch)
+        let s = initial()
+        let cmds = ui.Cmds.new<Msg>()
+        // Dismiss: the click may have moved focus onto the toast's button, so
+        // the handler re-grants focus to the record button for the spacebar.
+        s.toast_visible = true
+        update(mut s, Msg.DismissToast, mut cmds, mut res_rx, mut cmd_sink)
+        assert !s.toast_visible
+        match cmds.pop() {
+            .Some(ui.Effect.Focus { key }) => assert key == ptt_id()
+            _ => assert false
+        }
+        // Reveal re-grants it too.
+        let cmds2 = ui.Cmds.new<Msg>()
+        s.toast_visible = true
+        update(mut s, Msg.Reveal, mut cmds2, mut res_rx, mut cmd_sink)
+        match cmds2.pop() {
+            .Some(ui.Effect.Focus { key }) => assert key == ptt_id()
+            _ => assert false
+        }
         std.sync.Channel.close(cmd_ch)
         std.sync.Channel.close(res_ch)
         std.sync.Channel.release(move cmd_ch)
