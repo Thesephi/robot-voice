@@ -24,7 +24,11 @@ the GUI `robot_voice.gui.main` (package default) and the CLI `robot_voice.main`.
   variable of the same name feeds CI). Keep it in sync with the window title in
   `gui.blood`, which is compiled into the binary.
   (icon rendered from `resources/mic.svg`), signed with the identity in
-  `SIGN_IDENTITY` (ad-hoc when unset).
+  `SIGN_IDENTITY` (ad-hoc when unset). Bundle versions come from git in both
+  build scripts: `CFBundleShortVersionString` from the latest `vX.Y.Z` tag,
+  `CFBundleVersion` from the commit count; override with
+  `ROBOT_VOICE_SHORT_VERSION`/`ROBOT_VOICE_BUILD_VERSION` (`build.sh`) or
+  `MAS_SHORT_VERSION`/`MAS_BUILD_VERSION` (`build-mas.sh`).
 - Run `release/Robot Voice.app` (GUI) or `release/robot-voice [SECONDS] [OUT.wav]` (CLI).
 
 ## Distribution
@@ -52,11 +56,13 @@ do the signing and uploading. Two channels:
 
 ### 2. Mac App Store — manual, CLI-only
 
-Build the sandboxed, universal bundle (bump `MAS_BUILD_VERSION` for every upload):
+Build the sandboxed, universal bundle. Versions come from git: cut releases with
+`git tag vX.Y.Z`; `build-mas.sh` takes `CFBundleShortVersionString` from the latest
+tag and `CFBundleVersion` from the commit count (monotonic, so uploads never reuse a
+build number). Env vars `MAS_SHORT_VERSION` / `MAS_BUILD_VERSION` override both:
 
 ```sh
-MAS_PROVISION_PROFILE=<path>/Robot_Voice_MAS.provisionprofile \
-MAS_BUILD_VERSION=2 ./build-mas.sh
+MAS_PROVISION_PROFILE=<path>/Robot_Voice_MAS.provisionprofile ./build-mas.sh
 ```
 
 Validate, then upload — `altool` talks to App Store Connect directly:

@@ -15,8 +15,11 @@
 #   MAS_PROVISION_PROFILE   path to a Mac App Store provisioning profile to embed
 #   ROBOT_VOICE_APP_ID      bundle ID; must match the MAS App ID the profile is
 #                           built for (default: co.dklab.app.robotvoice)
-#   MAS_SHORT_VERSION       CFBundleShortVersionString (default: 1.0)
-#   MAS_BUILD_VERSION       CFBundleVersion (default: 1; bump for every upload)
+#   MAS_SHORT_VERSION       CFBundleShortVersionString (default: latest vX.Y.Z
+#                           git tag reachable from HEAD, else 1.0)
+#   MAS_BUILD_VERSION       CFBundleVersion (default: total commit count, which
+#                           only grows on main, so uploads never reuse a build
+#                           number; override only if you must)
 #   MAS_SKIP_PKG            set to 1 to skip the .pkg step (local testing)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -33,8 +36,18 @@ MAS_APP_ID="${ROBOT_VOICE_APP_ID:-co.dklab.app.robotvoice}"
 # Display/bundle name. Keep in sync with the window title in gui.blood, which
 # is compiled into the binary and cannot read this variable at runtime.
 APP_NAME="${ROBOT_VOICE_APP_NAME:-Robot Voice}"
-MAS_SHORT_VERSION="${MAS_SHORT_VERSION:-1.0}"
-MAS_BUILD_VERSION="${MAS_BUILD_VERSION:-1}"
+# Versioning: short version comes from the latest semver tag (cut releases with
+# `git tag vX.Y.Z`); the build number is the commit count so it strictly grows
+# and App Store Connect never sees a duplicate CFBundleVersion. Env vars win.
+if [ -z "${MAS_SHORT_VERSION:-}" ]; then
+    MAS_SHORT_VERSION="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')" || true
+    MAS_SHORT_VERSION="${MAS_SHORT_VERSION:-1.0}"
+fi
+if [ -z "${MAS_BUILD_VERSION:-}" ]; then
+    MAS_BUILD_VERSION="$(git rev-list --count HEAD 2>/dev/null)" || true
+    MAS_BUILD_VERSION="${MAS_BUILD_VERSION:-1}"
+fi
+echo "MAS version: $MAS_SHORT_VERSION (build $MAS_BUILD_VERSION)"
 MAS_SKIP_PKG="${MAS_SKIP_PKG:-0}"
 ENTITLEMENTS="resources/mas.entitlements"
 

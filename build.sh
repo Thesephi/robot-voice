@@ -2,6 +2,11 @@
 # Build the Robot Voice release artifacts into release/:
 #   robot-voice        CLI (record until Enter, robotize, save)
 #   Robot Voice.app  macOS bundle with the mic icon (push-to-talk GUI)
+#
+# Env vars:
+#   ROBOT_VOICE_SHORT_VERSION CFBundleShortVersionString (default: latest
+#                             vX.Y.Z git tag reachable from HEAD, else 1.0)
+#   ROBOT_VOICE_BUILD_VERSION CFBundleVersion (default: total commit count)
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH"
@@ -21,6 +26,18 @@ APP_BUNDLE_ID="${ROBOT_VOICE_APP_ID:-co.dklab.app.robotvoice}"
 # Display/bundle name. Keep in sync with the window title in gui.blood, which
 # is compiled into the binary and cannot read this variable at runtime.
 APP_NAME="${ROBOT_VOICE_APP_NAME:-Robot Voice}"
+
+# Versioning (same scheme as build-mas.sh): short version from the latest semver
+# tag, build number from the commit count so it strictly grows. Env vars win.
+if [ -z "${ROBOT_VOICE_SHORT_VERSION:-}" ]; then
+    ROBOT_VOICE_SHORT_VERSION="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')" || true
+    ROBOT_VOICE_SHORT_VERSION="${ROBOT_VOICE_SHORT_VERSION:-1.0}"
+fi
+if [ -z "${ROBOT_VOICE_BUILD_VERSION:-}" ]; then
+    ROBOT_VOICE_BUILD_VERSION="$(git rev-list --count HEAD 2>/dev/null)" || true
+    ROBOT_VOICE_BUILD_VERSION="${ROBOT_VOICE_BUILD_VERSION:-1}"
+fi
+echo "Release version: $ROBOT_VOICE_SHORT_VERSION (build $ROBOT_VOICE_BUILD_VERSION)"
 
 # Hardened runtime and a timestamp are required for notarization and only
 # make sense with a real identity. An ad-hoc signature has no stable identity
@@ -85,9 +102,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>$ROBOT_VOICE_SHORT_VERSION</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$ROBOT_VOICE_BUILD_VERSION</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>LSMinimumSystemVersion</key>
