@@ -23,8 +23,9 @@ env:
   # tag builds sign with the Developer ID identity from the SIGN_IDENTITY
   # repository variable, falling back to ad-hoc if it is unset.
   SIGN_IDENTITY: "${{ github.event_name == 'pull_request' && '-' || (vars.SIGN_IDENTITY || '-') }}"
-  # Bundle ID shared by build.sh and build-mas.sh; from the ROBOT_VOICE_APP_ID
-  # repository variable (build.sh falls back to the MAS App ID if unset).
+  # Bundle ID for build.sh; from the ROBOT_VOICE_APP_ID repository variable
+  # (build.sh falls back to co.dklab.app.robotvoicelite when unset — this
+  # repo's App ID is distinct from robot-voice-pro's).
   ROBOT_VOICE_APP_ID: "${{ vars.ROBOT_VOICE_APP_ID }}"
   # Display/bundle name for build.sh and artifact naming; from the
   # ROBOT_VOICE_APP_NAME repository variable, falling back to "Robot Voice".

@@ -19,16 +19,16 @@ mkdir -p "$REL"
 # Unset means ad-hoc ('-') — fine to run, not to distribute.
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
-# Bundle ID (CFBundleIdentifier). Sourced from ROBOT_VOICE_APP_ID so the
-# Developer ID and MAS builds share one identity; defaults to the MAS App ID.
-APP_BUNDLE_ID="${ROBOT_VOICE_APP_ID:-co.dklab.app.robotvoice}"
+# Bundle ID (CFBundleIdentifier). Sourced from ROBOT_VOICE_APP_ID; this repo's
+# App ID is distinct from robot-voice-pro's, falling back to the Lite variant.
+APP_BUNDLE_ID="${ROBOT_VOICE_APP_ID:-co.dklab.app.robotvoicelite}"
 
 # Display/bundle name. Keep in sync with the window title in gui.blood, which
 # is compiled into the binary and cannot read this variable at runtime.
 APP_NAME="${ROBOT_VOICE_APP_NAME:-Robot Voice}"
 
-# Versioning (same scheme as build-mas.sh): short version from the latest semver
-# tag, build number from the commit count so it strictly grows. Env vars win.
+# Versioning: short version from the latest semver tag, build number from the
+# commit count so it strictly grows. Env vars win.
 if [ -z "${ROBOT_VOICE_SHORT_VERSION:-}" ]; then
     ROBOT_VOICE_SHORT_VERSION="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')" || true
     ROBOT_VOICE_SHORT_VERSION="${ROBOT_VOICE_SHORT_VERSION:-1.0}"
